@@ -1,0 +1,58 @@
+WEEK 7 - SHARED POSTGRESQL DATABASE INITIALIZATION
+==================================================
+
+This lab reuses the existing PostgreSQL 17.11 container named postgres-lab.
+Do not add another PostgreSQL service to the Week 7 docker-compose.yml.
+
+1. Open a PowerShell terminal:
+
+   docker exec -it postgres-lab bash
+
+2. Connect as the PostgreSQL administrator:
+
+   psql -U postgres -d postgres
+
+3. Create the Week 7 application login (run only if it does not exist):
+
+   CREATE USER etl_user WITH LOGIN PASSWORD 'SET_YOUR_PASSWORD_HERE';
+
+   If the role already exists and you need to reset its password:
+
+   ALTER USER etl_user WITH PASSWORD 'SET_YOUR_PASSWORD_HERE';
+
+4. Create the Week 7 database (run only if it does not exist):
+
+   CREATE DATABASE loan_oltp OWNER etl_user;
+
+5. Exit psql and the container:
+
+   \\q
+   exit
+
+6. Apply the OLTP schema from the project directory in PowerShell:
+
+   Get-Content .\\database\\oltp_schema.sql -Raw |
+     docker exec -i postgres-lab psql -U postgres -d loan_oltp
+
+7. Verify:
+
+   docker exec postgres-lab psql -U etl_user -d loan_oltp -c "\\dt"
+   docker exec postgres-lab psql -U etl_user -d loan_oltp -c "SELECT * FROM loan_products ORDER BY product_id;"
+
+NETWORK REQUIREMENT
+-------------------
+The existing PostgreSQL container must be attached to this Docker network:
+
+   postgres-db_default
+
+The container has the network alias "postgres", so the Week 7 application
+connects to it using host "postgres" and port 5432. The application container
+must also join postgres-db_default (configured in docker-compose.yml).
+
+IMPORTANT
+---------
+- The CREATE USER and CREATE DATABASE commands are one-time initialization.
+- The OLTP schema must be applied to loan_oltp.
+- Do not run "docker compose down -v" unless you intentionally want to delete
+  the Week 7 ClickHouse volume and all warehouse data.
+- Use synthetic classroom data only.

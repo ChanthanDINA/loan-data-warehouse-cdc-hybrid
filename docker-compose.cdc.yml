@@ -1,0 +1,135 @@
+
+# CDC-only overlay for loan-data-warehouse-cdc-hybrid
+# Reuses existing PostgreSQL, ClickHouse and FastAPI containers.
+# Does not recreate or replace existing database services.
+
+services:
+
+  kafka:
+    image: apache/kafka:3.9.1
+    restart: unless-stopped
+    environment:
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:29092:29092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+      - ./cdc/kafka:/opt/loan-cdc-scripts:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+    networks:
+      - app_network
+
+  connect:
+    image: quay.io/debezium/connect:3.2.4.Final
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: loan-connect-cluster
+      CONFIG_STORAGE_TOPIC: loan-connect-configs
+      OFFSET_STORAGE_TOPIC: loan-connect-offsets
+      STATUS_STORAGE_TOPIC: loan-connect-status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_CONFIG_PROVIDERS: file
+      CONNECT_CONFIG_PROVIDERS_FILE_CLASS: org.apache.kafka.common.config.provider.FileConfigProvider
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8083:8083"
+    volumes:
+      - ./cdc/connect/connector-secrets.properties:/opt/kafka/external-config/connector-secrets.properties:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl -fsS http://localhost:8083/connectors >/dev/null
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 40s
+    networks:
+      - app_network
+      - postgres_shared
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    restart: unless-stopped
+    depends_on:
+      kafka:
+        condition: service_healthy
+      connect:
+        condition: service_healthy
+    environment:
+      KAFKA_CLUSTERS_0_NAME: loan-cdc
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: loan-connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
+    ports:
+      - "${BIND_ADDRESS:-127.0.0.1}:8088:8080"
+    networks:
+      - app_network
+
+  cdc-consumer:
+    build:
+      context: .
+      dockerfile: cdc/consumer/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_GROUP_ID: loan-dw-clickhouse-raw-v1
+
+      CLICKHOUSE_HOST: week7-clickhouse
+      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-loan_user}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env}
+      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-loan_dw}
+
+      CDC_BATCH_SIZE: ${CDC_BATCH_SIZE:-300}
+      CDC_FLUSH_SECONDS: ${CDC_FLUSH_SECONDS:-1.0}
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - app_network
+      - postgres_shared
+
+volumes:
+  kafka_data:
+    name: loan-cdc-kafka-data
+
+networks:
+  app_network:
+    external: true
+    name: week7-loan-warehouse_default
+
+  postgres_shared:
+    external: true
+    name: postgres-db_default
