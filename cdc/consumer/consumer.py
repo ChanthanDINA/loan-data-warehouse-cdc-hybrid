@@ -54,6 +54,8 @@ consumer = Consumer({
     "enable.auto.commit": False,
     "enable.partition.eof": False,
     "allow.auto.create.topics": False,
+    # Debezium creates a topic with its first event; notice it quickly.
+    "topic.metadata.refresh.interval.ms": 10000,
 })
 
 running = True

@@ -1,6 +1,6 @@
 /*
  * Administration: Users, Approvals, Roles, Activity.
- * Loaded after the page script and before portal-workflow.js.
+ * Loaded after the page script and before workflow.js.
  */
 
 let adminUsersCache = [];

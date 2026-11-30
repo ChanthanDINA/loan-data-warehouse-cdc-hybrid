@@ -144,7 +144,7 @@ const crosshair = {
     }
 };
 
-function drawChart(id, type, labels, datasets, { format = wholeNumber, tooltip, labelColumns = false, line = false, categories = false } = {}) {
+function drawChart(id, type, labels, datasets, { format = wholeNumber, tooltip, labelColumns = false, line = false, categories = false, stacked = false } = {}) {
     analyticsCharts[id]?.destroy();
     const theme = chartTheme();
     const tick = { color: theme.muted, font: { size: 12, family: "'DM Sans', sans-serif" } };
@@ -164,8 +164,8 @@ function drawChart(id, type, labels, datasets, { format = wholeNumber, tooltip, 
                     padding: 10, titleFont: { family: "'DM Sans', sans-serif" }, bodyFont: { weight: '600', family: "'DM Sans', sans-serif" }, boxWidth: 10, boxHeight: 3, callbacks: { label: tooltip || (item => ` ${format(item.parsed.y)} ${item.dataset.label}`) } }
             },
             scales: {
-                x: { grid: { display: false }, border: { color: theme.line }, ticks: { ...tick, ...(categories ? { font: { ...tick.font, size: 11 } } : {}), maxRotation: 0, autoSkip: !categories, autoSkipPadding: 14 } },
-                y: { beginAtZero: true, suggestedMax: 4, border: { display: false }, grid: { color: theme.line },
+                x: { stacked, grid: { display: false }, border: { color: theme.line }, ticks: { ...tick, ...(categories ? { font: { ...tick.font, size: 11 } } : {}), maxRotation: 0, autoSkip: !categories, autoSkipPadding: 14 } },
+                y: { stacked, beginAtZero: true, suggestedMax: 4, border: { display: false }, grid: { color: theme.line },
                     ticks: { ...tick, precision: 0, maxTicksLimit: 5, callback: format } }
             }
         }
@@ -247,6 +247,8 @@ async function loadAnalytics() {
         renderKpis(data);
         renderBars(data);
         renderCharts(data);
+        // Canvas text needs the web font; redraw once it has arrived.
+        document.fonts?.ready.then(() => Object.values(analyticsCharts).forEach(chart => chart.update('none')));
     } catch (error) {
         if (request !== analyticsRequestId || error.status === 401) return;
         body.hidden = !analyticsData;

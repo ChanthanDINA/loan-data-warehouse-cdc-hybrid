@@ -14,3 +14,6 @@ clickhouse-connect==0.8.17
 
 # Authentication
 python-jose[cryptography]==3.4.0
+
+# CDC monitoring
+confluent-kafka==2.8.2

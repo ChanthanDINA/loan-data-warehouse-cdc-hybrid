@@ -322,6 +322,7 @@ def load_demo_records():
         conn.close()
 
 # ---------- Sidebar ----------
+st.info("The CDC Control Room is now part of the [Digital Loan Portal](http://localhost:8000). Sign in and open **CDC Control Room**.")
 st.sidebar.markdown("## ◈ CDC Control Room")
 st.sidebar.caption("DATA OPERATIONS  /  LOAN PLATFORM")
 auto = st.sidebar.toggle("Auto refresh", value=True)

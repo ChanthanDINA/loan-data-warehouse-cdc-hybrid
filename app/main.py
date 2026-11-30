@@ -24,6 +24,7 @@ from jose import jwt, JWTError
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
+import cdc_monitor
 import loan_policy
 import portfolio_analytics
 
@@ -133,6 +134,22 @@ def describe_activity(method: str, path: str, status_code: int):
     elif path.startswith("/api/analytics"):
         target_type = "Portfolio analytics"
         labels = {"GET": ("Viewed portfolio analytics", "View")}
+    elif path.startswith("/api/cdc/playground"):
+        target_type = "CDC playground"
+        match = re.search(r"/playground/(\d+)", path)
+        target_id = match.group(1) if match else None
+        labels = {
+            "GET": ("Viewed CDC playground", "View"),
+            "POST": ("Inserted playground record", "Create"),
+            "PUT": ("Updated playground record", "Edit"),
+            "DELETE": ("Deleted playground record", "Delete"),
+        }
+    elif path.startswith("/api/cdc"):
+        target_type = "CDC pipeline"
+        labels = {
+            "GET": ("Viewed CDC event", "View"),
+            "POST": ("Restarted CDC connector", "Run"),
+        }
     elif path.startswith("/api/etl"):
         target_type = "Data pipeline"
         labels = {
@@ -233,7 +250,10 @@ async def capture_user_activity(request: Request, call_next):
     # the authentication audit. No request bodies, query strings, or credentials are stored.
     if (path.startswith("/api/")
             and path not in {"/api/auth/login", "/api/auth/refresh",
-                             "/api/admin/auth-audit", "/api/admin/activity-audit"}
+                             "/api/admin/auth-audit", "/api/admin/activity-audit",
+                             # Polled by the Control Room; opening an event is audited.
+                             "/api/cdc/status", "/api/cdc/activity", "/api/cdc/events"}
+            and not path.endswith("/trace")
             and request.method not in {"OPTIONS", "HEAD"}):
         authorization = request.headers.get("authorization", "")
         if authorization.lower().startswith("bearer "):
@@ -2318,3 +2338,128 @@ def run_etl(user=Depends(require_roles("ADMIN"))):
     except Exception as exc:
         logger.exception("ETL execution failed")
         raise HTTPException(status_code=500, detail="ETL execution failed; inspect application logs")
+
+
+# ============================================================
+# CDC CONTROL ROOM
+# ============================================================
+# Event payloads contain customer data, so only administrators see every table.
+# Training users see the pipeline status and the playground table.
+
+CDC_USER = require_roles("ADMIN", "DEMO")
+
+
+class PlaygroundRecord(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    student_name: str = Field(min_length=1, max_length=120)
+    city: str = Field(min_length=1, max_length=100)
+    status: str = Field(pattern=r"^(NEW|IN_PROGRESS|COMPLETED)$")
+
+
+def demo_only(user) -> bool:
+    return user["role"] == "DEMO"
+
+
+def query_events(function, *args, **kwargs):
+    client = None
+    try:
+        client = ch_client()
+        return function(client, *args, **kwargs)
+    except Exception:
+        logger.exception("CDC event query failed")
+        raise HTTPException(status_code=503, detail="Captured events are unavailable right now")
+    finally:
+        if client is not None:
+            client.close()
+
+
+@app.get("/api/cdc/status")
+def cdc_status(user=Depends(CDC_USER)):
+    return cdc_monitor.pipeline_status(os.environ["PG_DSN"], ch_client)
+
+
+@app.get("/api/cdc/activity")
+def cdc_activity(minutes: int = 60, user=Depends(CDC_USER)):
+    if minutes not in (60, 1440, 10080):
+        raise HTTPException(status_code=400, detail="Invalid period")
+    return query_events(cdc_monitor.activity, minutes, demo_only(user))
+
+
+@app.get("/api/cdc/events")
+def cdc_events(table: str = "", operation: str = "", search: str = "", offset: int = 0, user=Depends(CDC_USER)):
+    if table and table not in cdc_monitor.TABLES:
+        raise HTTPException(status_code=400, detail="Unknown table")
+    if operation and operation not in ("c", "u", "d", "r", "tombstone"):
+        raise HTTPException(status_code=400, detail="Unknown operation")
+    return query_events(cdc_monitor.list_events, demo_only(user), table, operation, search.strip()[:100],
+                        offset=max(0, min(offset, 100000)))
+
+
+@app.get("/api/cdc/events/{table}/{partition}/{offset}")
+def cdc_event(table: str, partition: int, offset: int, user=Depends(CDC_USER)):
+    if table not in cdc_monitor.TABLES or partition < 0 or offset < 0:
+        raise HTTPException(status_code=404, detail="Event not found")
+    if demo_only(user) and table != cdc_monitor.DEMO_TABLE:
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
+    event = query_events(cdc_monitor.event_detail, table, partition, offset)
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+    return event
+
+
+@app.post("/api/cdc/connector/restart", status_code=202)
+def cdc_restart(user=Depends(require_roles("SUPERADMIN"))):
+    try:
+        cdc_monitor.restart_failed()
+    except Exception:
+        logger.exception("Connector restart failed")
+        raise HTTPException(status_code=502, detail="Kafka Connect did not accept the restart")
+    return {"message": "Restart requested"}
+
+
+def playground(function, *args):
+    try:
+        return function(*args)
+    except cdc_monitor.PlaygroundError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+    except Exception:
+        logger.exception("CDC playground request failed")
+        raise HTTPException(status_code=503, detail="The playground database is unavailable")
+
+
+def playground_change(action, operation, demo_id=None, values=None):
+    started = datetime.now(timezone.utc)
+    changed = playground(cdc_monitor.playground_write, action, demo_id, values)
+    if changed is None:
+        raise HTTPException(status_code=404, detail="Record not found")
+    return {"demo_id": changed, "operation": operation, "at": started}
+
+
+@app.get("/api/cdc/playground")
+def cdc_playground_rows(user=Depends(CDC_USER)):
+    return playground(cdc_monitor.playground_rows)
+
+
+@app.post("/api/cdc/playground", status_code=201)
+def cdc_playground_insert(payload: PlaygroundRecord, user=Depends(CDC_USER)):
+    return playground_change("insert", "c", values=payload.model_dump())
+
+
+@app.put("/api/cdc/playground/{demo_id}")
+def cdc_playground_update(demo_id: int, payload: PlaygroundRecord, user=Depends(CDC_USER)):
+    return playground_change("update", "u", demo_id, payload.model_dump())
+
+
+@app.delete("/api/cdc/playground/{demo_id}")
+def cdc_playground_delete(demo_id: int, user=Depends(CDC_USER)):
+    return playground_change("delete", "d", demo_id)
+
+
+@app.get("/api/cdc/playground/{demo_id}/trace")
+def cdc_playground_trace(demo_id: int, since: datetime, operation: str, user=Depends(CDC_USER)):
+    if operation not in ("c", "u", "d"):
+        raise HTTPException(status_code=400, detail="Unknown operation")
+    if since.tzinfo is None:
+        since = since.replace(tzinfo=timezone.utc)
+    return query_events(cdc_monitor.trace, demo_id, since, operation) or {"landed_at": None}

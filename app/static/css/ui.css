@@ -1,7 +1,7 @@
 /*
  * Portal design system: the single source for colours, spacing and components.
- * Rules are !important inside a cascade layer so they outrank the older inline
- * styles in index.html. Change the --p-* tokens to restyle both themes.
+ * Rules are !important inside a cascade layer so they outrank the older
+ * styles in base.css. Change the --p-* tokens to restyle both themes.
  */
 @layer portal {
 :root {
@@ -11,7 +11,7 @@
   --p-ok: #0f7a52; --p-ok-bg: #e5f6ee; --p-warn: #8a5a06; --p-warn-bg: #fff3dc; --p-bad: #b4293a; --p-bad-bg: #fdecee;
   --p-info: #2853b8; --p-info-bg: #e9effd; --p-flat: #4d5b72; --p-flat-bg: #eceff4;
   --p-side: #101f3c;
-  --p-series-1: #257de0; --p-series-2: #f47230;
+  --p-series-1: #257de0; --p-series-2: #f47230; --p-series-3: #00b894; --p-series-4: #f2a600;
   --p-r: 10px; --p-r-lg: 14px;
 }
 html[data-theme="dark"] {
@@ -21,7 +21,7 @@ html[data-theme="dark"] {
   --p-ok: #6fd6aa; --p-ok-bg: #12372c; --p-warn: #f0c36a; --p-warn-bg: #3a2d12; --p-bad: #ff9aa5; --p-bad-bg: #40202a;
   --p-info: #9db9ff; --p-info-bg: #1d2f57; --p-flat: #b6c2d6; --p-flat-bg: #26334c;
   --p-side: #0a1222;
-  --p-series-1: #338ced; --p-series-2: #e76624;
+  --p-series-1: #338ced; --p-series-2: #e76624; --p-series-3: #00a888; --p-series-4: #d28e05;
 }
 html body [hidden][hidden][hidden] { display: none !important; }
 
@@ -469,4 +469,45 @@ div:where(.swal2-container).swal2-backdrop-show { background: rgba(10,20,40,.55)
   background: var(--p-surface-2) !important; border: 1px solid var(--p-line) !important; border-radius: var(--p-r) !important; }
 .pw-rules li { display: flex !important; gap: 8px !important; align-items: center !important; font-size: 13px !important; color: var(--p-muted) !important; }
 .pw-rules .is-met { color: var(--p-ok) !important; }
+
+/* ---------- CDC control room ---------- */
+.ui-note.tone-success { background: var(--p-ok-bg) !important; color: var(--p-ok) !important; }
+.ui-note .btn { color: var(--p-text) !important; }
+.cdc-banner { align-items: center !important; font-size: 14px !important; font-weight: 600 !important; }
+.cdc-banner:empty { display: none !important; }
+.cdc-stages { list-style: none !important; margin: 0 0 18px !important; padding: 0 !important; display: grid !important; grid-template-columns: repeat(5, minmax(0, 1fr)) !important; gap: 26px !important; }
+.cdc-stage { position: relative !important; background: var(--p-surface) !important; border: 1px solid var(--p-line) !important; border-top: 3px solid var(--p-ok) !important; border-radius: var(--p-r-lg) !important; padding: 14px 16px !important; box-shadow: var(--p-shadow) !important; }
+.cdc-stage.is-warning { border-top-color: var(--p-warn) !important; } .cdc-stage.is-error { border-top-color: var(--p-bad) !important; }
+.cdc-stage-top { display: flex !important; justify-content: space-between !important; align-items: center !important; gap: 8px !important; }
+.cdc-stage-top > i { font-size: 20px !important; color: var(--p-muted) !important; }
+.cdc-state { display: inline-flex !important; align-items: center !important; gap: 5px !important; font-size: 12px !important; font-weight: 600 !important; color: var(--p-ok) !important; }
+.is-warning .cdc-state { color: var(--p-warn) !important; } .is-error .cdc-state { color: var(--p-bad) !important; }
+.cdc-stage h3 { font: 700 15px/1.4 'Manrope', sans-serif !important; color: var(--p-text) !important; margin: 10px 0 2px !important; }
+.cdc-stage p { font-size: 12.5px !important; color: var(--p-muted) !important; margin: 0 0 10px !important; overflow-wrap: anywhere !important; }
+.cdc-stage dl { margin: 0 !important; padding-top: 10px !important; border-top: 1px solid var(--p-line) !important; display: flex !important; flex-wrap: wrap !important; justify-content: space-between !important; gap: 2px 8px !important; font-size: 12.5px !important; }
+.cdc-stage dt { color: var(--p-muted) !important; font-weight: 400 !important; } .cdc-stage dd { margin: 0 !important; color: var(--p-text) !important; font-weight: 600 !important; overflow-wrap: anywhere !important; }
+.cdc-arrow { position: absolute !important; right: -21px !important; top: 50% !important; transform: translateY(-50%) !important; font-size: 16px !important; color: var(--p-muted) !important; }
+.cdc-toolbar { margin-bottom: 14px !important; }
+.cdc-toolbar .ui-count { margin: 0 !important; }
+.cdc-toolbar .form-check { display: flex !important; gap: 8px !important; align-items: center !important; padding: 0 !important; font-size: 14px !important; color: var(--p-text) !important; }
+.cdc-toolbar .form-check-input { margin: 0 !important; float: none !important; }
+.cdc-kpis { grid-template-columns: repeat(5, minmax(0, 1fr)) !important; }
+.cdc-op { display: inline-flex !important; align-items: center !important; gap: 6px !important; border-radius: 99px !important; padding: 3px 10px !important; font-size: 12px !important; font-weight: 600 !important; background: var(--p-flat-bg) !important; color: var(--p-flat) !important; }
+.cdc-op.is-ok { background: var(--p-ok-bg) !important; color: var(--p-ok) !important; } .cdc-op.is-info { background: var(--p-info-bg) !important; color: var(--p-info) !important; } .cdc-op.is-bad { background: var(--p-bad-bg) !important; color: var(--p-bad) !important; }
+.cdc-steps li div { line-height: 1.35 !important; } .cdc-steps small { display: block !important; font-weight: 400 !important; color: var(--p-muted) !important; }
+.cdc-compare td { font-size: 13px !important; overflow-wrap: anywhere !important; vertical-align: top !important; } .cdc-compare em { color: var(--p-muted) !important; }
+.cdc-compare tr.is-changed > td { background: var(--p-warn-bg) !important; }
+.cdc-json { max-height: 260px !important; overflow: auto !important; margin: 10px 0 0 !important; padding: 12px !important; font-size: 12px !important; background: var(--p-surface-2) !important; border: 1px solid var(--p-line) !important; border-radius: var(--p-r) !important; color: var(--p-text) !important; }
+.ana-legend { flex-wrap: wrap !important; } .ana-legend i.is-three { background: var(--p-series-3) !important; } .ana-legend i.is-four { background: var(--p-series-4) !important; }
+@media (max-width: 1199px) {
+  .cdc-stages { grid-template-columns: 1fr !important; gap: 10px !important; }
+  .cdc-arrow { display: none !important; }
+  .cdc-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+}
+@media (max-width: 767px) { .cdc-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; } }
+@media (max-width: 767px) {
+  .table-responsive > .table.adm-table { min-width: 0 !important; }
+  .adm-table tbody td .loan-row-actions { width: 100% !important; }
+}
+@media (max-width: 767px) { .table-responsive:has(> .adm-table) { border: 0 !important; overflow: visible !important; } }
 }
