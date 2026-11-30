@@ -10,6 +10,10 @@ A hardened development and classroom baseline, not a certified production system
 - Account status and role are checked on every request.
 - New users and reset passwords must be changed at the next sign-in. Reset links work once and expire after 30 minutes.
 
+## PostgreSQL accounts
+
+`database/password_policy` applies the same password rules to PostgreSQL accounts. See [PASSWORD-POLICY.md](PASSWORD-POLICY.md).
+
 ## Roles
 
 | Capability | Superadmin | Admin | Loan Officer | Credit Manager | Loan Operations | Analyst | Demo |

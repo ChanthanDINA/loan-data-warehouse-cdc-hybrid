@@ -70,7 +70,7 @@ app/            FastAPI portal
   static/                 index.html, css/ and js/
 cdc/            Debezium connector, topic script and Kafka consumer
 dashboard/      Earlier Streamlit dashboard
-database/       PostgreSQL setup scripts
+database/       PostgreSQL setup scripts and password policy
 etl/            PostgreSQL to ClickHouse ETL
 warehouse/      ClickHouse schemas and analytical queries
 docs/           Documentation
@@ -81,6 +81,7 @@ docker-compose.yml
 
 - [Setup](docs/SETUP.md): PostgreSQL, CDC and first start
 - [Security](docs/SECURITY.md): accounts, roles, controls and known gaps
+- [PostgreSQL password policy](docs/PASSWORD-POLICY.md): rules, operations and test script
 - [Loan processing SOP](docs/SOP-LOAN-PROCESSING.md): procedure for bank staff
 - [Student lab](docs/STUDENT_LAB.md): classroom exercise
 

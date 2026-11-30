@@ -43,6 +43,8 @@ Get-Content .\database\cdc_replication_setup.sql -Raw | docker exec -i postgres-
 docker exec -it postgres-lab psql -U postgres -d loan_oltp -c "\password debezium_user"
 ```
 
+If the password policy (section 8) is active, `\password` is refused because it sends a pre-hashed password that cannot be checked. Use `ALTER ROLE ... PASSWORD '...'` instead; the server masks it in its log.
+
 ## 3. CDC playground table
 
 Replace `REPLACE_WITH_STRONG_DEMO_PASSWORD` in `database/cdc_demo_playground_setup.sql` with the value you will use for `DEMO_PG_PASSWORD`, run it, then restore the placeholder:
@@ -93,6 +95,10 @@ Invoke-RestMethod http://localhost:8083/connectors/loan-oltp-postgres-source/sta
 1. Sign in at http://localhost:8000 and submit a loan.
 2. Select **Update reporting data** in Portfolio Analytics.
 3. In the portal, open **CDC Control Room** as an Administrator or Training User. All five stages should say Working. In **Playground**, insert, update and delete a record and watch it reach the warehouse. `r` is a snapshot read, `c` insert, `u` update, `d` delete; a delete is followed by a tombstone.
+
+## 8. Password policy for PostgreSQL (optional)
+
+See [PASSWORD-POLICY.md](PASSWORD-POLICY.md): rules, operations, notes and the test script.
 
 ## How CDC behaves
 
