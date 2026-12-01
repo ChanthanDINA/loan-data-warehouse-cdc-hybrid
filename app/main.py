@@ -9,6 +9,7 @@ import secrets
 import re
 import smtplib
 from email.message import EmailMessage
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from decimal import Decimal
@@ -24,6 +25,7 @@ from jose import jwt, JWTError
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
+import activity_alerts
 import cdc_monitor
 import loan_policy
 import portfolio_analytics
@@ -74,6 +76,10 @@ if not BOOTSTRAP_USERNAME or len(BOOTSTRAP_PASSWORD) < 14:
 
 bearer_scheme = HTTPBearer(auto_error=False)
 app = FastAPI(title="Digital Lending API", version="2.1.0")
+
+# Filled by the endpoint so the activity record can name the loan it changed.
+activity_detail = ContextVar("activity_detail", default=None)
+
 
 def describe_activity(method: str, path: str, status_code: int):
     """Translate API routes into readable business activities for the audit trail."""
@@ -182,14 +188,21 @@ def describe_activity(method: str, path: str, status_code: int):
     if status_code == 202 and method in {"PATCH", "DELETE"}:
         label = f"Submitted {verb.lower()} approval request for {target_type.lower()}"
     elif status_code >= 400:
-        label = f"Attempted to {verb.lower()} {target_type.lower()} (unsuccessful)"
+        wording = {"Status change": "change status of", "Security change": "change", "Sign out": "end"}
+        label = f"Attempted to {wording.get(verb, verb.lower())} {target_type.lower()} (unsuccessful)"
     summary = label
     if target_id:
         summary = f"{label} · {target_type} ID {target_id}"
     return verb, label, target_type, target_id, summary
 
 
-def record_user_activity(token, method, path, status_code, ip_address, user_agent):
+ACTIVITY_NAMES = {
+    "Loan application": "SELECT application_number FROM loan_applications WHERE CAST(loan_id AS text) = :id",
+    "Platform user": "SELECT username FROM app_users WHERE CAST(user_id AS text) = :id",
+}
+
+
+def record_user_activity(token, method, path, status_code, ip_address, user_agent, detail=None):
     try:
         claims = jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
         uid = int(claims.get("sub"))
@@ -200,6 +213,13 @@ def record_user_activity(token, method, path, status_code, ip_address, user_agen
             method, path, status_code
         )
         with engine.begin() as connection:
+            if detail and status_code < 400:
+                target_id = target_id or detail.get("id")
+                if detail.get("text"):
+                    summary = f"{activity_label} · {detail['text']}"
+            elif target_id and target_type in ACTIVITY_NAMES:
+                name = connection.execute(text(ACTIVITY_NAMES[target_type]), {"id": target_id}).scalar()
+                summary = f"{activity_label} · {name}" if name else summary
             connection.execute(text("""
                 INSERT INTO app_activity_audit
                     (user_id, username, role, action, resource,
@@ -238,6 +258,8 @@ SECURITY_HEADERS = {
 
 @app.middleware("http")
 async def capture_user_activity(request: Request, call_next):
+    detail = {}
+    activity_detail.set(detail)
     response = await call_next(request)
     path = request.url.path
     response.headers.update(SECURITY_HEADERS)
@@ -251,6 +273,7 @@ async def capture_user_activity(request: Request, call_next):
     if (path.startswith("/api/")
             and path not in {"/api/auth/login", "/api/auth/refresh",
                              "/api/admin/auth-audit", "/api/admin/activity-audit",
+                             "/api/admin/alerts", "/api/admin/alerts/read",
                              # Polled by the Control Room; opening an event is audited.
                              "/api/cdc/status", "/api/cdc/activity", "/api/cdc/events"}
             and not path.endswith("/trace")
@@ -263,6 +286,7 @@ async def capture_user_activity(request: Request, call_next):
                 authorization.split(" ", 1)[1], request.method, path, response.status_code,
                 request.client.host if request.client else None,
                 request.headers.get("user-agent", "")[:1000],
+                detail,
             )
     return response
 
@@ -314,6 +338,11 @@ class ChangeReason(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     reason: str = Field(min_length=8, max_length=500)
+
+
+class AlertsRead(BaseModel):
+    activity_id: int = Field(ge=0, lt=2**63)
+    audit_id: int = Field(ge=0, lt=2**63)
 
 
 class LoanEdit(BaseModel):
@@ -641,6 +670,7 @@ def ensure_identity_store():
         connection.execute(text("""
             CREATE INDEX IF NOT EXISTS ix_loan_workflow_loan ON app_loan_workflow(loan_id, event_id)
         """))
+        activity_alerts.ensure_schema(connection)
         # Evidence of who did what is append-only.
         connection.execute(text("""
             CREATE OR REPLACE FUNCTION app_block_audit_change() RETURNS trigger AS $$
@@ -1307,6 +1337,19 @@ def activity_audit(limit: int = 500, actor=Depends(require_roles("ADMIN"))):
     return [dict(row) for row in rows]
 
 
+@app.get("/api/admin/alerts")
+def admin_alerts(views: bool = False, actor=Depends(require_roles("ADMIN"))):
+    with engine.begin() as connection:
+        return activity_alerts.list_alerts(connection, actor, views)
+
+
+@app.post("/api/admin/alerts/read")
+def admin_alerts_read(payload: AlertsRead, actor=Depends(require_roles("ADMIN"))):
+    with engine.begin() as connection:
+        activity_alerts.mark_read(connection, actor, payload.activity_id, payload.audit_id)
+    return {"message": "Alerts marked as read"}
+
+
 # ============================================================
 # HELPER FUNCTIONS
 # ============================================================
@@ -1703,6 +1746,11 @@ def add_loan_event(connection, loan_id, application_number, event_type, user,
     """), {"id": loan_id, "number": application_number, "type": event_type, "old": old_status,
            "new": new_status, "code": reason_code, "comment": comment, "amount": amount,
            "uid": user["user_id"], "username": user["username"], "role": user["role"]})
+    detail = activity_detail.get()
+    if detail is not None:
+        change = f": {old_status} to {new_status}" if event_type == "STATUS_CHANGE" else ""
+        note = " (first approval)" if event_type == "FIRST_APPROVAL" else ""
+        detail.update(id=str(loan_id), text=f"{application_number}{change}{note}")
 
 
 def pending_loan_change(connection, loan_id: int):

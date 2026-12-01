@@ -1,4 +1,4 @@
-/* Application shell: session, navigation, loan list, notifications and settings. */
+/* Application shell: session, navigation, loan list and settings. */
 
         // =========================================================
         // COMMON UTILITIES
@@ -756,136 +756,6 @@
             }
         }
 
-        // Activity notifications are generated after successful portal actions.
-        // They are stored per signed-in user in this browser (not on the server).
-        function notificationStorageKey() {
-            const identity = currentUser?.user_id ?? currentUser?.username ?? 'guest';
-            return `loan_portal_notifications_${String(identity).toLowerCase()}`;
-        }
-
-        function getPortalNotifications() {
-            try {
-                const value = JSON.parse(localStorage.getItem(notificationStorageKey()) || '[]');
-                return Array.isArray(value) ? value : [];
-            } catch (_) { return []; }
-        }
-
-        function savePortalNotifications(items) {
-            try { localStorage.setItem(notificationStorageKey(), JSON.stringify(items.slice(0, 60))); }
-            catch (error) { console.warn('Unable to save portal notifications:', error); }
-            renderNotificationCount();
-        }
-
-        function renderNotificationCount() {
-            const badge = $('notificationCount');
-            if (!badge) return;
-            const count = getPortalNotifications().filter(item => !item.read).length;
-            badge.textContent = count > 99 ? '99+' : String(count);
-            badge.style.display = count ? 'inline-grid' : 'none';
-            badge.setAttribute('aria-label', `${count} unread notification${count === 1 ? '' : 's'}`);
-        }
-
-        function addPortalNotification(title, message, type = 'info') {
-            const items = getPortalNotifications();
-            items.unshift({
-                id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-                title: String(title || 'Portal activity'),
-                message: String(message || ''),
-                type: ['success', 'warning', 'error', 'info'].includes(type) ? type : 'info',
-                created_at: new Date().toISOString(),
-                read: false
-            });
-            savePortalNotifications(items);
-        }
-
-        async function openNotifications() {
-            const items = getPortalNotifications();
-            const unread = items.filter(item => !item.read).length;
-            const iconFor = {
-                success: 'check-lg',
-                warning: 'exclamation-triangle',
-                error: 'x-lg',
-                info: 'info-lg'
-            };
-            const timeLabel = (value) => {
-                const date = new Date(value);
-                if (Number.isNaN(date.getTime())) return 'Recently';
-                return date.toLocaleString([], {
-                    month: 'short', day: 'numeric', year: 'numeric',
-                    hour: 'numeric', minute: '2-digit'
-                });
-            };
-
-            const listHtml = items.length ? items.map(item => {
-                const type = ['success', 'warning', 'error', 'info'].includes(item.type) ? item.type : 'info';
-                return `
-                    <article class="notification-item ${item.read ? '' : 'is-unread'}">
-                        <div class="notification-item-icon ${type}">
-                            <i class="bi bi-${iconFor[type]}"></i>
-                        </div>
-                        <div class="notification-item-body">
-                            <div class="notification-item-top">
-                                <div class="notification-item-title">${escapeHTML(item.title)}</div>
-                                ${item.read ? '' : '<span class="notification-new-dot" title="Unread"></span>'}
-                            </div>
-                            <div class="notification-item-message">${escapeHTML(item.message)}</div>
-                            <div class="notification-item-time"><i class="bi bi-clock me-1"></i>${escapeHTML(timeLabel(item.created_at))}</div>
-                        </div>
-                    </article>`;
-            }).join('') : `
-                <div class="notification-empty">
-                    <div class="notification-empty-icon"><i class="bi bi-bell"></i></div>
-                    <div class="notification-empty-title">You're all caught up</div>
-                    <div class="notification-empty-copy">When you create or update something in the portal, your activity updates will appear here.</div>
-                </div>`;
-
-            const result = await Swal.fire({
-                title: '',
-                html: `
-                    <section class="notification-center">
-                        <header class="notification-center-head">
-                            <div class="notification-center-title">
-                                <div class="notification-center-mark"><i class="bi bi-bell"></i></div>
-                                <div>
-                                    <div class="notification-center-heading">Notifications</div>
-                                    <div class="notification-center-subtitle">Your latest portal activity, all in one place</div>
-                                </div>
-                            </div>
-                            ${unread ? `<span class="notification-unread-pill">${unread} new</span>` : '<span class="notification-unread-pill">All caught up</span>'}
-                        </header>
-                        ${items.length ? `
-                            <div class="notification-toolbar">
-                                <span class="notification-toolbar-label">Recent activity</span>
-                                ${unread ? '<button type="button" class="notification-mark-read" id="notificationMarkAllRead"><i class="bi bi-check2-all me-1"></i>Mark all as read</button>' : '<span class="notification-toolbar-label">Up to date</span>'}
-                            </div>` : ''}
-                        <div class="notification-list">${listHtml}</div>
-                    </section>`,
-                showConfirmButton: true,
-                confirmButtonText: 'Done',
-                confirmButtonColor: getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#4263eb',
-                width: 620,
-                padding: 0,
-                heightAuto: false,
-                customClass: { popup: 'notification-swal-popup' },
-                didOpen: () => {
-                    const markButton = document.getElementById('notificationMarkAllRead');
-                    if (markButton) {
-                        markButton.addEventListener('click', () => {
-                            const latest = getPortalNotifications();
-                            savePortalNotifications(latest.map(item => ({ ...item, read: true })));
-                            Swal.close();
-                            Toast.fire({ icon: 'success', title: 'All notifications marked as read' });
-                        }, { once: true });
-                    }
-                }
-            });
-
-            if (result.isConfirmed) {
-                // Opening the notification center is not itself a read action.
-                // Users explicitly mark all as read using the toolbar action.
-            }
-        }
-
         async function openPortalSettings() {
             const currentTheme = document.documentElement.getAttribute('data-theme') || 'light';
             const savedAccent = localStorage.getItem('loan_app_accent') || 'blue';
@@ -1004,9 +874,6 @@
 
         // Apply the saved preference on every page load.
         applyTheme(localStorage.getItem('loan_app_theme') || 'light');
-        // Initialize the notification badge after the page markup is ready.
-        renderNotificationCount();
-
 
         // =========================================================
         // USER-PERSONALIZED ACCENT COLOR
@@ -1179,6 +1046,7 @@
                 if (canApply) await loadProducts();
                 restoreWorkspaceTab();
                 loadActiveWorkspace();
+                startActivityAlerts();
 
                 // The password-change confirmation already acknowledges first login.
                 // Avoid stacking a second large welcome dialog immediately afterward.

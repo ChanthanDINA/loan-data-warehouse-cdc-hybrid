@@ -93,7 +93,7 @@ Rejected, Cancelled and Disbursed are final. A customer who wants to proceed lat
 
 ## 7. Records
 
-Each application keeps its history: who acted, role, time, reason and comment. Administrators can export authentication and activity records from **Administration**. The retention period must be set by the bank under local regulation.
+Each application keeps its history: who acted, role, time, reason and comment. Admin and Superadmin are alerted to user activity within about 20 seconds while signed in. Administrators can export authentication and activity records from **Administration**. The retention period must be set by the bank under local regulation.
 
 ## 8. Known gaps
 

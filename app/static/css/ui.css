@@ -199,7 +199,7 @@ code { color: var(--p-muted) !important; background: transparent !important; }
 
 /* ---------- dialogs ---------- */
 .swal2-container { padding: 16px !important; }
-div:where(.swal2-container).swal2-backdrop-show { background: rgba(10,20,40,.55) !important; }
+body:not(.swal2-toast-shown) > div:where(.swal2-container).swal2-backdrop-show { background: rgba(10,20,40,.55) !important; }
 .ui-dialog { background: var(--p-surface) !important; color: var(--p-text) !important; border: 1px solid var(--p-line) !important; border-radius: var(--p-r-lg) !important;
   box-shadow: 0 18px 50px rgba(8,18,38,.28) !important; font-family: 'DM Sans', system-ui, sans-serif !important; overflow: hidden !important; backdrop-filter: none !important; }
 .ui-dialog .swal2-title { color: var(--p-text) !important; font: 700 19px/1.35 'Manrope', sans-serif !important; padding: 18px 24px 0 !important; }
@@ -510,4 +510,18 @@ div:where(.swal2-container).swal2-backdrop-show { background: rgba(10,20,40,.55)
   .adm-table tbody td .loan-row-actions { width: 100% !important; }
 }
 @media (max-width: 767px) { .table-responsive:has(> .adm-table) { border: 0 !important; overflow: visible !important; } }
+
+/* ---------- notification centre ---------- */
+.notification-toolbar { flex-wrap: wrap !important; background: var(--p-surface) !important; }
+.notification-views { margin: 0 !important; font-size: 13px !important; color: var(--p-text) !important; }
+.notification-mark-read { min-height: 36px !important; font-size: 13px !important; background: var(--p-info-bg) !important; color: var(--p-info) !important; }
+.notification-center-subtitle, .notification-item-message { font-size: 13px !important; }
+.notification-item-title { font-size: 14px !important; }
+.notification-item-time { font-size: 12px !important; margin-top: 4px !important; color: var(--p-muted) !important; }
+.notification-unread-pill { font-size: 12px !important; }
+.notification-item-icon.warning { background: var(--p-warn-bg) !important; color: var(--p-warn) !important; }
+.notification-item-icon.info { background: var(--p-info-bg) !important; color: var(--p-info) !important; }
+.notification-swal-popup .swal2-actions { gap: 8px !important; }
+.notification-own { display: inline-block !important; margin-left: 4px !important; padding: 0 7px !important; border-radius: 99px !important; background: var(--p-flat-bg) !important; color: var(--p-flat) !important; font-size: 12px !important; font-weight: 600 !important; }
+.notification-item.is-unread { border-left: 3px solid var(--accent) !important; }
 }

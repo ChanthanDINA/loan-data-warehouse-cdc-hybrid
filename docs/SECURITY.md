@@ -39,6 +39,7 @@ Lending controls are in `app/loan_policy.py` and described in the [SOP](SOP-LOAN
 
 - Loan amendments and deletions, and changes to users, take effect only after a different administrator approves them. Unlocking is immediate because it changes no credential or access.
 - Captured events contain customer data. Only Administrators can open them, and each opening is recorded.
+- Admin and Superadmin are alerted in the portal to what every other user does: changes, refused or failed actions, sign-ins and sign-outs, failed sign-ins and password resets. Page views are optional. Alerts are read from the audit tables; `app_alert_reads` keeps only how far each administrator has read.
 - `app_loan_workflow`, `app_auth_audit` and `app_activity_audit` are append-only. The database owner could still disable the triggers, so ship audit data elsewhere in production.
 
 ## User API
