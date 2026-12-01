@@ -52,7 +52,7 @@ function Wait-Healthy {
             if ((Invoke-RestMethod "$PortalUrl/health" -TimeoutSec 5).status -ne 'ok') { continue }
             $status = Invoke-RestMethod "$ConnectUrl/connectors/$connector/status" -TimeoutSec 5
             $states = @($status.connector.state) + @($status.tasks | ForEach-Object { $_.state })
-            if ($states -contains 'FAILED') { Invoke-RestMethod "$ConnectUrl/connectors/$connector/restart?includeTasks=true&onlyFailed=true" -Method Post -TimeoutSec 5 | Out-Null; continue }
+            if ($states -contains 'FAILED') { Invoke-RestMethod "$ConnectUrl/connectors/$connector/restart?includeTasks=true&onlyFailed=true" -Method Post -ContentType "application/json" -TimeoutSec 5 | Out-Null; continue }
             if (($states -join ',') -ne 'RUNNING,RUNNING') { continue }
             if ((Invoke-Sql "SELECT active FROM pg_replication_slots WHERE slot_name = 'loan_dw_debezium';").Text -eq 't') { return $true }
         }

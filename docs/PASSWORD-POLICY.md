@@ -20,7 +20,7 @@ How `postgres-lab` enforces the Digital Loan Portal's password rules, how to ope
 | Locks after 3 failures | 60 minutes | 60 minutes | Never |
 | Must change at first sign-in | Yes | No | No |
 
-Service accounts are `etl_user`, `debezium_user`, `loan_demo_app`, `airflow` and `pfms_user`. They are never locked, because anyone able to reach the port could otherwise stop the portal, CDC or Airflow with three wrong passwords. The `postgres` superuser is not locked either.
+Service accounts are `etl_user`, `debezium_user`, `loan_demo_app`, `airflow`, `pfms_user` and `replicator` (see [POSTGRES-CLUSTER.md](POSTGRES-CLUSTER.md)). They are never locked, because anyone able to reach the port could otherwise stop the portal, CDC or Airflow with three wrong passwords. The `postgres` superuser is not locked either.
 
 The rules apply when a password is set. Passwords that existed before the policy keep working until they are changed.
 

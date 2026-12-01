@@ -26,7 +26,18 @@ function Wait-Ready {
     return $false
 }
 function Get-Volume { docker inspect $Container --format '{{range .Mounts}}{{if eq .Destination \"/var/lib/postgresql/data\"}}{{.Name}}{{end}}{{end}}' }
-function Start-Original { docker compose -p $Project -f $ComposeFile up -d }
+# With the cluster enabled, its settings and current primary volume must stay in use.
+$stackDir = Split-Path -Parent $ComposeFile
+$stackEnv = Join-Path $stackDir '.env'
+$settings = @(if (Test-Path -LiteralPath $stackEnv) { [IO.File]::ReadAllLines($stackEnv) })
+$cluster = ($settings -match '^COMPOSE_FILE=.*compose\.cluster\.yaml').Count -gt 0
+$primaryVolume = ($settings -match '^PRIMARY_VOLUME=') -replace '^PRIMARY_VOLUME=', '' | Select-Object -First 1
+if (-not $primaryVolume) { $primaryVolume = "${Project}_postgres_data" }
+$clusterFiles = if ($cluster) { '-f', (Join-Path $here '..\cluster\compose.cluster.yaml') } else { @() }
+function Start-Original {
+    if ($cluster) { docker compose --project-directory $stackDir -p $Project -f $ComposeFile -f $overlay @clusterFiles up -d }
+    else { docker compose -p $Project -f $ComposeFile up -d }
+}
 
 # Local connections need the administrator password. It is passed by environment
 # variable name only, so it never appears on a command line or on disk.
@@ -49,7 +60,8 @@ $originalPassword = $env:PGPASSWORD
 if (-not (Test-Path -LiteralPath $ComposeFile)) { Stop-WithError "Compose file not found: $ComposeFile" }
 $volume = Get-Volume
 # A different project name would silently create a new, empty database volume.
-if ($volume -ne "${Project}_postgres_data") { Stop-WithError "Container uses volume '$volume', expected '${Project}_postgres_data'." }
+if ($volume -ne $primaryVolume) { Stop-WithError "Container uses volume '$volume', expected '$primaryVolume'." }
+if ($Remove -and $cluster) { Stop-WithError 'The cluster uses the policy image. The policy cannot be removed while compose.cluster.yaml is loaded.' }
 Initialize-AdminPassword
 $databases = Invoke-Sql 'SELECT count(*) FROM pg_database'
 
@@ -80,7 +92,7 @@ Write-Host "Backup: $dump"
 docker build -q -t $Image $here
 if ($LASTEXITCODE -ne 0) { Stop-WithError 'Image build failed. Nothing changed.' }
 
-docker compose -p $Project -f $ComposeFile -f $overlay up -d
+docker compose --project-directory $stackDir -p $Project -f $ComposeFile -f $overlay @clusterFiles up -d
 $ok = $LASTEXITCODE -eq 0 -and (Wait-Ready) -and ((Get-Volume) -eq $volume) -and ((Invoke-Sql 'SELECT count(*) FROM pg_database') -eq $databases)
 if ($ok) {
     Get-Content -LiteralPath (Join-Path $here 'password_policy.sql') -Raw | docker exec -i -e PGPASSWORD $Container psql -q -U postgres -w -v ON_ERROR_STOP=1 | Out-Null

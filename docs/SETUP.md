@@ -98,6 +98,8 @@ Invoke-RestMethod http://localhost:8083/connectors/loan-oltp-postgres-source/sta
 
 ## 8. Password policy for PostgreSQL (optional)
 
+See [POSTGRES-CLUSTER.md](POSTGRES-CLUSTER.md) to keep two standby copies of the server.
+
 See [PASSWORD-POLICY.md](PASSWORD-POLICY.md): rules, operations, notes and the test script.
 
 ## How CDC behaves

@@ -78,6 +78,7 @@ docker-compose.yml
 
 - [Setup](docs/SETUP.md): PostgreSQL, CDC and first start
 - [Security](docs/SECURITY.md): accounts, roles, controls and known gaps
+- [PostgreSQL cluster](docs/POSTGRES-CLUSTER.md): one primary, two standbys, failover and tests
 - [PostgreSQL password policy](docs/PASSWORD-POLICY.md): rules, operations and test script
 - [Loan processing SOP](docs/SOP-LOAN-PROCESSING.md): procedure for bank staff
 - [Student lab](docs/STUDENT_LAB.md): classroom exercise

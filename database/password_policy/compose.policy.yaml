@@ -37,7 +37,7 @@ services:
       - -c
       - credcheck.max_auth_failure=3
       - -c
-      - credcheck.whitelist_auth_failure=postgres,etl_user,debezium_user,loan_demo_app,airflow,pfms_user
+      - credcheck.whitelist_auth_failure=postgres,etl_user,debezium_user,loan_demo_app,airflow,pfms_user,replicator
       - -c
       - credcheck.auth_delay_ms=500
       # pg_cron releases locks after 60 minutes
