@@ -1,8 +1,0 @@
-streamlit==1.45.1
-streamlit-autorefresh==1.0.1
-clickhouse-connect==0.8.17
-confluent-kafka==2.8.2
-pandas==2.2.3
-plotly==6.1.2
-requests==2.32.3
-psycopg2-binary==2.9.10
