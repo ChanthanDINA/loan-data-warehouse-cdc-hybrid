@@ -22,14 +22,14 @@ services:
       - credcheck.password_min_digit=1
       - -c
       - credcheck.password_min_special=1
-      # Last 5 passwords, 90 days. credcheck also records rejected attempts, so a
-      # count alone could be flushed; the interval (5 x 90 days) keeps real entries.
+      # Expiry is 60 days. credcheck also records rejected attempts, so a 5-entry
+      # history alone could be flushed; the 450-day interval keeps real entries.
       - -c
       - credcheck.password_reuse_history=5
       - -c
       - credcheck.password_reuse_interval=450
       - -c
-      - credcheck.password_valid_until=90
+      - credcheck.password_valid_until=60
       - -c
       - credcheck.password_valid_warning=14
       # Lock after 3 failures. Accounts used by services are never locked: anyone
@@ -45,3 +45,5 @@ services:
       - cron.database_name=postgres
       - -c
       - cron.use_background_workers=on
+      - -c
+      - credcheck.reset_superuser=on

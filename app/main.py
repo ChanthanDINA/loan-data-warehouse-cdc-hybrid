@@ -53,7 +53,7 @@ if not JWT_SECRET_KEY or len(JWT_SECRET_KEY) < 32:
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_MINUTES = int(os.getenv("ACCESS_TOKEN_MINUTES", "30"))
 SESSION_MAX_HOURS = int(os.getenv("SESSION_MAX_HOURS", "8"))  # Absolute session limit
-PASSWORD_MAX_AGE_DAYS = 90  # Three-month rotation policy
+PASSWORD_MAX_AGE_DAYS = 60  # Same as credcheck.password_valid_until in compose.policy.yaml
 PASSWORD_HISTORY_COUNT = 5
 LOGIN_MAX_ATTEMPTS = 3
 LOGIN_LOCK_MINUTES = 60

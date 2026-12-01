@@ -16,7 +16,6 @@ The ETL owns the warehouse dimensions and facts. CDC lands raw events only, so d
 | Service | URL | Notes |
 |---|---|---|
 | Loan portal and API | http://localhost:8000 | Includes the CDC Control Room; API docs at `/docs` |
-| Streamlit dashboard | http://localhost:8501 | Replaced by the portal page; no sign-in |
 | Kafka UI | http://localhost:8088 | |
 | Kafka Connect | http://localhost:8083 | |
 | Mailpit | http://localhost:8025 | Local inbox for password reset emails |
@@ -36,7 +35,6 @@ Rebuild one service after changing its code:
 
 ```powershell
 docker compose up -d --build --no-deps app
-docker compose up -d --build --no-deps dashboard
 docker compose up -d --build --no-deps cdc-consumer
 ```
 
@@ -69,7 +67,6 @@ app/            FastAPI portal
   cdc_monitor.py          CDC Control Room checks and events
   static/                 index.html, css/ and js/
 cdc/            Debezium connector, topic script and Kafka consumer
-dashboard/      Earlier Streamlit dashboard
 database/       PostgreSQL setup scripts and password policy
 etl/            PostgreSQL to ClickHouse ETL
 warehouse/      ClickHouse schemas and analytical queries

@@ -68,7 +68,7 @@ async function requirePasswordChange(user) {
     const fields = { current: 'firstLoginCurrentPassword', next: 'firstLoginNewPassword', confirm: 'firstLoginConfirmPassword' };
     const result = await portalDialog({
         icon: 'bi-shield-lock', title: 'Change your password', locked: true,
-        subtitle: user.password_expired ? 'Your password is more than 90 days old.' : 'Set your own password to continue.',
+        subtitle: user.password_expired ? 'Your password is more than 60 days old.' : 'Set your own password to continue.',
         confirmText: 'Update password', cancelText: 'Sign out', focus: '#' + fields.current, width: 500,
         body: passwordForm(fields),
         didOpen: popup => bindPasswordForm(popup, fields),

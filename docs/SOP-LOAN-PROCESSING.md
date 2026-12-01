@@ -79,7 +79,7 @@ Rejected, Cancelled and Disbursed are final. A customer who wants to proceed lat
 | C8 | Identical application within 10 minutes is refused | [System] |
 | C9 | Workflow, sign-in and activity records are append-only for the application | [System] |
 | C10 | Sign-out after 15 idle minutes; sessions end after 8 hours | [System] |
-| C11 | Lock after 3 failed sign-ins; passwords expire after 90 days; last 5 not reusable | [System] |
+| C11 | Lock after 3 failed sign-ins; passwords expire after 60 days; last 5 not reusable | [System] |
 | C12 | Phone numbers masked for roles that do not serve customers | [System] |
 | C13 | Identity and document verification | Manual |
 | C14 | Quarterly access review | Manual |

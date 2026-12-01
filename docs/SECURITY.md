@@ -4,7 +4,7 @@ A hardened development and classroom baseline, not a certified production system
 
 ## Accounts and sessions
 
-- Passwords are stored as PBKDF2-HMAC-SHA256 (310,000 rounds, random salt). They need 14 or more characters with upper and lower case, a number and a symbol, expire after 90 days, and the last 5 cannot be reused.
+- Passwords are stored as PBKDF2-HMAC-SHA256 (310,000 rounds, random salt). They need 14 or more characters with upper and lower case, a number and a symbol, expire after 60 days, and the last 5 cannot be reused.
 - Three failed sign-ins lock an account for 60 minutes. A Superadmin can unlock it sooner with a recorded reason.
 - Sign-in issues a JWT (30 minutes, renewed while active, 8 hours at most). The portal signs out after 15 idle minutes. Changing or resetting a password ends every earlier session.
 - Account status and role are checked on every request.
@@ -60,7 +60,7 @@ Lending controls are in `app/loan_policy.py` and described in the [SOP](SOP-LOAN
 
 ## Network
 
-Kafka, Kafka Connect, Kafka UI and Mailpit have no sign-in, and Mailpit shows password reset links. Compose publishes them and ClickHouse on 127.0.0.1 only. Set `BIND_ADDRESS=0.0.0.0` only on a trusted classroom network. The Streamlit dashboard has no sign-in either.
+Kafka, Kafka Connect, Kafka UI and Mailpit have no sign-in, and Mailpit shows password reset links. Compose publishes them and ClickHouse on 127.0.0.1 only. Set `BIND_ADDRESS=0.0.0.0` only on a trusted classroom network.
 
 ## Before production
 

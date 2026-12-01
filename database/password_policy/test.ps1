@@ -23,9 +23,27 @@ function Test-That([string]$Name, [bool]$Ok, [string]$Detail = '') {
 }
 function Write-Note([string]$Text) { $script:warned++; Write-Host "  NOTE  $Text" -ForegroundColor Yellow }
 
+# Local connections need the administrator password. It is passed by environment
+# variable name only, so it never appears on a command line or on disk.
+function Initialize-AdminPassword {
+    docker exec -e PGPASSWORD $Container psql -U postgres -w -Atc 'SELECT 1' 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { return }
+    $secure = Read-Host "Password for the postgres administrator on $Container" -AsSecureString
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { $env:PGPASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+    docker exec -e PGPASSWORD $Container psql -U postgres -w -Atc 'SELECT 1' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $env:PGPASSWORD = $originalPassword
+        Write-Host "STOPPED: Cannot sign in to $Container as postgres. Nothing changed." -ForegroundColor Red
+        exit 1
+    }
+}
+$originalPassword = $env:PGPASSWORD
+
 # SQL goes through standard input, so quotes need no escaping.
 function Invoke-Sql([string]$Sql) {
-    $output = $Sql | docker exec -i $Container psql -U postgres -d postgres -At -q -v ON_ERROR_STOP=1 2>&1 | ForEach-Object { "$_" }
+    $output = $Sql | docker exec -i -e PGPASSWORD $Container psql -U postgres -w -d postgres -At -q -v ON_ERROR_STOP=1 2>&1 | ForEach-Object { "$_" }
     [pscustomobject]@{ Ok = ($LASTEXITCODE -eq 0); Text = (($output -join "`n").Trim()) }
 }
 function Get-Value([string]$Sql) { (Invoke-Sql $Sql).Text }
@@ -46,8 +64,8 @@ function Remove-TestRole {
     Invoke-Sql "DROP ROLE IF EXISTS $role;" | Out-Null
 }
 
-$ping = Invoke-Sql 'SELECT 1;'
-if (-not $ping.Ok) { Write-Host "Cannot reach $Container. $($ping.Text)" -ForegroundColor Red; exit 1 }
+if (-not (docker ps -q --filter "name=^$Container$")) { Write-Host "$Container is not running." -ForegroundColor Red; exit 1 }
+Initialize-AdminPassword
 
 try {
     Write-Section '1. Configuration'
@@ -60,7 +78,7 @@ try {
         'credcheck.password_ignore_case'    = 'off'   # "on" disables the upper and lower case rules
         'credcheck.password_reuse_history'  = '5'
         'credcheck.password_reuse_interval' = '450'
-        'credcheck.password_valid_until'    = '90'
+        'credcheck.password_valid_until'    = '60'
         'credcheck.max_auth_failure'        = '3'
         'credcheck.encrypted_password_allowed' = 'off'
         'credcheck.no_password_logging'     = 'on'
@@ -72,7 +90,10 @@ try {
         Test-That "$name = $($expected[$name])" ($value -eq $expected[$name]) "is '$value'"
     }
     Test-That 'Lock release job is scheduled' ((Get-Value "SELECT count(*) FROM cron.job WHERE jobname = 'release-expired-locks' AND active;") -eq '1')
-    Test-That 'Last lock release run succeeded' ((Get-Value 'SELECT status FROM cron.job_run_details WHERE end_time IS NOT NULL ORDER BY runid DESC LIMIT 1;') -eq 'succeeded')
+    # The job runs every minute; right after a start it may not have run yet.
+    $deadline = (Get-Date).AddSeconds(75)
+    do { $run = Get-Value 'SELECT status FROM cron.job_run_details WHERE end_time IS NOT NULL ORDER BY runid DESC LIMIT 1;'; if (-not $run) { Start-Sleep -Seconds 5 } } while (-not $run -and (Get-Date) -lt $deadline)
+    Test-That 'Last lock release run succeeded' ($run -eq 'succeeded') "is '$run'"
 
     Write-Section '2. Complexity'
     $first = New-Password
@@ -103,8 +124,9 @@ try {
     $reuse = Invoke-Sql "ALTER ROLE $role PASSWORD '$first';"
     Test-That 'Earlier password is refused, even after rejected attempts' ((-not $reuse.Ok) -and $reuse.Text -match 'reuse') $reuse.Text
     Test-That 'Current password is refused as the new one' (-not (Invoke-Sql "ALTER ROLE $role PASSWORD '$second';").Ok)
-    $days = Get-Value "SELECT round(extract(epoch FROM rolvaliduntil - now()) / 86400) FROM pg_roles WHERE rolname = '$role';"
-    Test-That 'Expiry is set to 90 days' ($days -eq '90') "is '$days' days"
+    # Expiry is rounded up to midnight, so it is 60 days and some hours.
+    $days = Get-Value "SELECT floor(extract(epoch FROM rolvaliduntil - now()) / 86400) FROM pg_roles WHERE rolname = '$role';"
+    Test-That 'Expiry is set to 60 days' ($days -eq '60') "is '$days' days"
     $third = New-Password
     Invoke-Sql "ALTER ROLE $role PASSWORD '$third' VALID UNTIL 'infinity';" | Out-Null
     Test-That 'A service password can be set to never expire' ((Get-Value "SELECT rolvaliduntil FROM pg_roles WHERE rolname = '$role';") -eq 'infinity')
@@ -153,6 +175,7 @@ finally {
     Write-Section 'Clean up'
     Remove-TestRole
     Test-That 'Temporary account removed' ((Get-Value "SELECT count(*) FROM pg_roles WHERE rolname = '$role';") -eq '0')
+    $env:PGPASSWORD = $originalPassword
 }
 
 Write-Host "`n$($script:passed) passed, $($script:failed) failed, $($script:warned) notes"

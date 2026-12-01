@@ -1,5 +1,5 @@
 # Digital lending platform
-# FastAPI + PostgreSQL OLTP + Python ETL + ClickHouse OLAP + Debezium/Kafka CDC + Streamlit
+# FastAPI + PostgreSQL OLTP + Python ETL + ClickHouse OLAP + Debezium/Kafka CDC
 #
 # PostgreSQL is an existing shared container (postgres-lab).
 # This Compose project intentionally does NOT create another PostgreSQL service.
@@ -244,43 +244,6 @@ services:
       timeout: 5s
       retries: 5
       start_period: 20s
-    networks:
-      - app_network
-      - postgres_shared
-
-  # ---------------------------------------------------------------------------
-  # Streamlit: CDC Control Room and playground
-  # ---------------------------------------------------------------------------
-  dashboard:
-    build:
-      context: .
-      dockerfile: dashboard/Dockerfile
-    container_name: week7-dashboard
-    restart: unless-stopped
-    environment:
-      CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
-      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-loan_user}
-      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in project .env}
-      CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-loan_dw}
-      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
-      KAFKA_GROUP_ID: loan-dw-clickhouse-raw-v1
-      DEBEZIUM_CONNECT_URL: http://connect:8083
-      CDC_EVENT_TABLE: cdc_events
-      DEMO_PG_HOST: postgres-lab
-      DEMO_PG_PORT: "5432"
-      DEMO_PG_DATABASE: loan_oltp
-      DEMO_PG_USER: ${DEMO_PG_USER:-loan_demo_app}
-      DEMO_PG_PASSWORD: ${DEMO_PG_PASSWORD:?Set DEMO_PG_PASSWORD in project .env}
-    ports:
-      - "8501:8501"
-    depends_on:
-      kafka:
-        condition: service_healthy
-      connect:
-        condition: service_healthy
-      clickhouse:
-        condition: service_healthy
     networks:
       - app_network
       - postgres_shared

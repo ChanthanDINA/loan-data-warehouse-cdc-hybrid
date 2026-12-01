@@ -15,8 +15,8 @@ $here = $PSScriptRoot
 $overlay = Join-Path $here 'compose.policy.yaml'
 $backups = Join-Path $here '..\..\backups'
 
-function Stop-WithError([string]$Message) { Write-Host "STOPPED: $Message" -ForegroundColor Red; exit 1 }
-function Invoke-Sql([string]$Sql) { docker exec $Container psql -U postgres -At -v ON_ERROR_STOP=1 -c $Sql }
+function Stop-WithError([string]$Message) { $env:PGPASSWORD = $originalPassword; Write-Host "STOPPED: $Message" -ForegroundColor Red; exit 1 }
+function Invoke-Sql([string]$Sql) { docker exec -e PGPASSWORD $Container psql -U postgres -w -At -v ON_ERROR_STOP=1 -c $Sql }
 function Wait-Ready {
     foreach ($i in 1..30) {
         docker exec $Container pg_isready -U postgres -q
@@ -28,10 +28,29 @@ function Wait-Ready {
 function Get-Volume { docker inspect $Container --format '{{range .Mounts}}{{if eq .Destination \"/var/lib/postgresql/data\"}}{{.Name}}{{end}}{{end}}' }
 function Start-Original { docker compose -p $Project -f $ComposeFile up -d }
 
+# Local connections need the administrator password. It is passed by environment
+# variable name only, so it never appears on a command line or on disk.
+function Initialize-AdminPassword {
+    docker exec -e PGPASSWORD $Container psql -U postgres -w -Atc 'SELECT 1' 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { return }
+    $secure = Read-Host "Password for the postgres administrator on $Container" -AsSecureString
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+    try { $env:PGPASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) }
+    docker exec -e PGPASSWORD $Container psql -U postgres -w -Atc 'SELECT 1' 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        $env:PGPASSWORD = $originalPassword
+        Write-Host "STOPPED: Cannot sign in to $Container as postgres. Nothing changed." -ForegroundColor Red
+        exit 1
+    }
+}
+$originalPassword = $env:PGPASSWORD
+
 if (-not (Test-Path -LiteralPath $ComposeFile)) { Stop-WithError "Compose file not found: $ComposeFile" }
 $volume = Get-Volume
 # A different project name would silently create a new, empty database volume.
 if ($volume -ne "${Project}_postgres_data") { Stop-WithError "Container uses volume '$volume', expected '${Project}_postgres_data'." }
+Initialize-AdminPassword
 $databases = Invoke-Sql 'SELECT count(*) FROM pg_database'
 
 if (-not $Yes) {
@@ -42,13 +61,15 @@ if (-not $Yes) {
 if ($Remove) {
     Start-Original
     if (-not (Wait-Ready)) { Stop-WithError "Server did not start. Check: docker logs $Container" }
+    if (Invoke-Sql 'SHOW shared_preload_libraries') { Stop-WithError "The policy is still loaded. Remove its options from $ComposeFile." }
+    $env:PGPASSWORD = $originalPassword
     Write-Host 'Policy removed. Passwords and data are unchanged.' -ForegroundColor Green
     exit 0
 }
 
 New-Item -ItemType Directory -Force $backups | Out-Null
 $dump = Join-Path $backups ("{0}_all_{1}.sql" -f $Container, (Get-Date -Format 'yyyyMMdd_HHmmss'))
-docker exec $Container pg_dumpall -U postgres -f /tmp/policy_backup.sql
+docker exec -e PGPASSWORD $Container pg_dumpall -U postgres -w -f /tmp/policy_backup.sql
 if ($LASTEXITCODE -ne 0) { Stop-WithError 'Backup failed. Nothing changed.' }
 docker cp "${Container}:/tmp/policy_backup.sql" $dump
 $copied = $LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dump) -and (Select-String -LiteralPath $dump -Pattern 'PostgreSQL database cluster dump complete' -Quiet)
@@ -62,7 +83,7 @@ if ($LASTEXITCODE -ne 0) { Stop-WithError 'Image build failed. Nothing changed.'
 docker compose -p $Project -f $ComposeFile -f $overlay up -d
 $ok = $LASTEXITCODE -eq 0 -and (Wait-Ready) -and ((Get-Volume) -eq $volume) -and ((Invoke-Sql 'SELECT count(*) FROM pg_database') -eq $databases)
 if ($ok) {
-    Get-Content -LiteralPath (Join-Path $here 'password_policy.sql') -Raw | docker exec -i $Container psql -q -U postgres -v ON_ERROR_STOP=1 | Out-Null
+    Get-Content -LiteralPath (Join-Path $here 'password_policy.sql') -Raw | docker exec -i -e PGPASSWORD $Container psql -q -U postgres -w -v ON_ERROR_STOP=1 | Out-Null
     $ok = $LASTEXITCODE -eq 0 -and ((Invoke-Sql 'SHOW credcheck.password_min_length') -eq '14')
 }
 if (-not $ok) {
@@ -71,4 +92,5 @@ if (-not $ok) {
     if (Wait-Ready) { Stop-WithError 'Original server restored.' }
     Stop-WithError "Original server did not start. Check: docker logs $Container"
 }
+$env:PGPASSWORD = $originalPassword
 Write-Host 'Password policy is active.' -ForegroundColor Green

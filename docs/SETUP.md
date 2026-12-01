@@ -1,6 +1,6 @@
 # Setup
 
-Run every command in PowerShell from the project root. PostgreSQL runs in the existing `postgres-lab` container; do not add another PostgreSQL service.
+Run every command in PowerShell from the project root. If `postgres-lab` asks for a local password, set it for the session with `$env:PGPASSWORD = Read-Host` and add `-e PGPASSWORD` after `docker exec` or `docker exec -i`. PostgreSQL runs in the existing `postgres-lab` container; do not add another PostgreSQL service.
 
 ## 1. PostgreSQL
 
