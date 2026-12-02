@@ -1,6 +1,9 @@
-# One primary and two standbys. A commit is confirmed only after at least one
-# standby has also written it to disk, so losing the primary loses no confirmed data.
+# One primary and two standbys. A commit is confirmed only after a standby has also
+# written it to disk, so losing the primary loses no confirmed data.
 #
+#   cluster.ps1 -Action auto        keep working by itself while one node is left
+#   cluster.ps1 -Action manual      turn that off
+#   cluster.ps1 -Action pause       hold the watchdog before maintenance (resume ends it)
 #   cluster.ps1 -Action enable      set it up (restarts the server once)
 #   cluster.ps1 -Action status      show the nodes, delay and any problem
 #   cluster.ps1 -Action test        check that data reaches both standbys
@@ -12,11 +15,13 @@
 #
 # Volumes are never deleted. The postgres password is asked for and not stored.
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('enable', 'status', 'test', 'failover', 'rebuild', 'mode', 'slots', 'disable')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('enable', 'status', 'test', 'failover', 'rebuild', 'mode', 'slots', 'disable', 'auto', 'manual', 'watch', 'pause', 'resume')][string]$Action,
     [ValidateSet('standby1', 'standby2')][string]$Node,
     [ValidateSet('sync', 'async')][string]$Mode,
     [switch]$AllowDataLoss,
     [switch]$Yes,
+    [switch]$Auto,
+    [string]$TaskName = 'PostgresClusterWatchdog',
     [string]$StackDir = 'C:\DataEngineering\b. postgres-db',
     [string]$Container = 'postgres-lab',
     [string]$Image = 'postgres-lab-policy:17',
@@ -31,6 +36,12 @@ $originalPassword = $env:PGPASSWORD
 $nodes = 'standby1', 'standby2'
 $syncNames = 'ANY 1 (standby1, standby2)'
 $stopped = @()
+$stateFile = Join-Path $StackDir 'cluster-state.json'
+$pauseFile = Join-Path $StackDir 'cluster-watchdog.paused'
+$beatFile = Join-Path $StackDir 'cluster-watchdog.beat'
+$logFile = Join-Path $StackDir 'cluster-watchdog.log'
+$sqlUser = 'postgres'
+$sqlTimeout = 60
 
 function Stop-WithError([string]$Message) { $env:PGPASSWORD = $originalPassword; Write-Host "STOPPED: $Message" -ForegroundColor Red; exit 1 }
 function Write-Step([string]$Message) { Write-Host $Message -ForegroundColor Cyan }
@@ -67,7 +78,7 @@ function Test-Running([string]$Name) { (docker ps -q --filter "name=^$Name`$") -
 function Invoke-Sql([string]$Sql, [string]$On = $Container, [string]$Database = 'postgres', [int]$Timeout = 0) {
     $connection = "dbname=$Database"
     if ($Timeout) { $Sql = "SET statement_timeout = '${Timeout}s';`n$Sql" }
-    $output = $Sql | docker exec -i -e PGPASSWORD $On psql -U postgres -w -d $connection -At -q -v ON_ERROR_STOP=1 2>&1 | ForEach-Object { "$_" }
+    $output = $Sql | docker exec -i -e PGPASSWORD -e PGCONNECT_TIMEOUT=5 $On timeout $sqlTimeout psql -U $sqlUser -w -d $connection -At -q -v ON_ERROR_STOP=1 2>&1 | ForEach-Object { "$_" }
     [pscustomobject]@{ Ok = ($LASTEXITCODE -eq 0); Text = (($output -join "`n").Trim()) }
 }
 function Get-Value([string]$Sql, [string]$On = $Container, [string]$Database = 'postgres') {
@@ -76,6 +87,13 @@ function Get-Value([string]$Sql, [string]$On = $Container, [string]$Database = '
     $result.Text
 }
 function Initialize-AdminPassword([string]$On = $Container) {
+    if ($Auto) {
+        # The watchdog uses the replication account, which is not an administrator.
+        $script:sqlUser = 'replicator'
+        $env:PGPASSWORD = Get-Setting 'REPLICATION_PASSWORD'
+        if (-not (Invoke-Sql 'SELECT 1;' $On).Ok) { Stop-WithError "Cannot sign in to $On as replicator." }
+        return
+    }
     if ((Invoke-Sql 'SELECT 1;' $On).Ok) { return }
     $secure = Read-Host "Password for the postgres administrator" -AsSecureString
     $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
@@ -112,14 +130,14 @@ function Set-NodeSync([string]$On, [string]$Names) {
 }
 # CDC may not read a change before both standbys have it. Otherwise, after a failover,
 # it would hold a position the new primary never had and skip new changes.
-function Set-CdcLimit([string]$Names) {
-    Get-Value "ALTER SYSTEM SET synchronized_standby_slots = '$(if ($Names) { $nodes -join ', ' })';" | Out-Null
+function Set-CdcLimit([string[]]$List) {
+    Get-Value "ALTER SYSTEM SET synchronized_standby_slots = '$($List -join ', ')';" | Out-Null
     Get-Value 'SELECT pg_reload_conf();' | Out-Null
 }
 function Set-Sync([string]$Names) {
     Set-Settings @{ SYNC_MODE = $(if ($Names) { 'sync' } else { 'async' }) }
     Set-NodeSync $Container $Names
-    Set-CdcLimit $Names
+    Set-CdcLimit $(if ($Names) { $nodes } else { @() })
     foreach ($name in $nodes) { if (Test-Running (Get-NodeName $name)) { Set-NodeSync (Get-NodeName $name) $Names } }
 }
 function Get-Streaming { Get-Value "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND application_name IN ('standby1','standby2');" }
@@ -185,6 +203,244 @@ function Set-FailoverSlots {
         finally { if ($connector.Stopped) { try { Invoke-RestMethod "$ConnectUrl/connectors/$($connector.Name)/resume" -Method Put -TimeoutSec 10 | Out-Null } catch { Write-Host "Resume connector $($connector.Name) by hand." -ForegroundColor Yellow } } }
     }
 }
+# ---------- automatic mode ----------
+# In automatic mode every healthy standby must confirm each commit. The state file
+# lists the standbys known to hold every confirmed commit; only those may be promoted.
+# The list in the file is always equal to or smaller than what the server enforces:
+# a standby leaves the file before the server stops waiting for it, and enters the
+# file only after the server waits for it and it has caught up.
+function Test-Auto { (Get-Setting 'SYNC_MODE') -eq 'auto' }
+function Get-InSync {
+    try { @((Get-Content -LiteralPath $stateFile -Raw -ErrorAction Stop | ConvertFrom-Json).in_sync | Where-Object { $_ -in $nodes }) } catch { @() }
+}
+function Set-InSync([string[]]$List) {
+    $json = @{ in_sync = @($List | Where-Object { $_ }); updated = (Get-Date -Format 's') } | ConvertTo-Json
+    $bytes = $utf8.GetBytes($json)
+    $stream = New-Object IO.FileStream("$stateFile.new", [IO.FileMode]::Create)
+    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
+    Move-Item -LiteralPath "$stateFile.new" -Destination $stateFile -Force
+}
+function Get-SyncText([string[]]$List) { $l = @($List | Where-Object { $_ }); if ($l.Count) { "ANY $($l.Count) ($(($l | Sort-Object) -join ', '))" } else { '' } }
+function Get-Enforced { @([regex]::Matches((Get-Value 'SHOW synchronous_standby_names;'), 'standby[12]') | ForEach-Object { $_.Value }) }
+function Set-Enforced([string[]]$List) {
+    $l = @($List | Where-Object { $_ } | Sort-Object)
+    Get-Value "ALTER SYSTEM SET synchronous_standby_names = '$(Get-SyncText $l)';" | Out-Null
+    Get-Value "ALTER SYSTEM SET synchronized_standby_slots = '$($l -join ', ')';" | Out-Null
+    Get-Value 'SELECT pg_reload_conf();' | Out-Null
+}
+function Get-Flush([string]$Name) { [decimal](Get-Value "SELECT COALESCE(max(pg_wal_lsn_diff(flush_lsn, '0/0')), -1) FROM pg_stat_replication WHERE application_name = '$Name' AND state = 'streaming';") }
+function Get-Current { [decimal](Get-Value "SELECT pg_wal_lsn_diff(pg_current_wal_flush_lsn(), '0/0');") }
+# True once every named standby holds all commits confirmed before the server waited for it.
+function Confirm-InSync([string[]]$List) {
+    Start-Sleep -Seconds 2
+    $target = Get-Current
+    Wait-Until { @($List | Where-Object { (Get-Flush $_) -lt $target }).Count -eq 0 } 12
+}
+function Write-Log([string]$Message) {
+    try {
+        if ((Test-Path -LiteralPath $logFile) -and (Get-Item -LiteralPath $logFile).Length -gt 2MB) { Move-Item -LiteralPath $logFile -Destination "$logFile.old" -Force }
+        [IO.File]::AppendAllText($logFile, "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')  $Message`r`n", $utf8)
+    }
+    catch { }
+    Write-Host $Message
+}
+# Only one action changes the cluster at a time.
+function Enter-Lock([int]$Seconds) {
+    $id = [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash($utf8.GetBytes($StackDir.ToLower()))) -replace '-', ''
+    $script:mutex = New-Object Threading.Mutex($false, "Local\PostgresCluster-$id")
+    try { return $script:mutex.WaitOne([TimeSpan]::FromSeconds($Seconds)) } catch [Threading.AbandonedMutexException] { return $true }
+}
+function Exit-Lock { try { $script:mutex.ReleaseMutex() } catch { } }
+function Invoke-Child([string[]]$Arguments) {
+    Exit-Lock
+    try {
+        $base = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Auto', '-Yes', '-StackDir', $StackDir, '-Container', $Container, '-Image', $Image, '-ConnectUrl', $ConnectUrl
+        & powershell.exe @base @Arguments 2>&1 | ForEach-Object { if ("$_".Trim()) { Write-Log "    $_" } }
+        return ($LASTEXITCODE -eq 0)
+    }
+    finally { $script:locked = Enter-Lock 120 }
+}
+
+function Get-PrimaryState {
+    $status = docker inspect $Container --format '{{.State.Status}}' 2>$null
+    if (-not $status) { return 'absent' }
+    if ($status -eq 'paused') { return 'paused' }
+    if ($status -ne 'running') { return 'stopped' }
+    $answer = docker exec $Container sh -c 'timeout 5 pg_isready -q -t 4; echo code=$?' 2>$null
+    if ($answer -contains 'code=0') { return 'ready' }
+    if ($answer -contains 'code=1') { return 'starting' }
+    # Compare only this start: an old message must not count.
+    $since = docker inspect $Container --format '{{.State.StartedAt}}' 2>$null
+    if ((docker logs --since $since --tail 3 $Container 2>&1 | ForEach-Object { "$_" }) -match 'holds no primary data') { return 'damaged' }
+    return 'silent'
+}
+function Update-InSync {
+    $enforced = @(Get-Enforced)
+    $inSync = @(Get-InSync)
+    $now = Get-Current
+    $script:history += $now
+    if ($script:history.Count -gt 4) { $script:history = @($script:history[-4..-1]) }
+    $old = $script:history[0]
+    $healthy = @(); $caughtUp = @()
+    foreach ($name in $nodes) {
+        $flush = Get-Flush $name
+        # A standby must have written what the primary had written about ten seconds ago.
+        $good = $flush -ge 0 -and ($script:history.Count -lt 4 -or $flush -ge $old)
+        if ($good) { $script:bad[$name] = 0; $healthy += $name } else { $script:bad[$name]++ }
+        if ($flush -ge 0 -and $flush -ge $script:history[[Math]::Max(0, $script:history.Count - 2)]) { $script:good[$name]++ } else { $script:good[$name] = 0 }
+        if ($script:good[$name] -ge 2) { $caughtUp += $name }
+    }
+    $keep = @($enforced | Where-Object { $script:bad[$_] -lt 2 })
+    if ($keep.Count -lt $enforced.Count -or @($inSync | Where-Object { $_ -notin $enforced }).Count) {
+        Set-InSync @($inSync | Where-Object { $_ -in $keep })
+        Set-Enforced $keep
+        Write-Log "Commits now wait for: $(if ($keep) { $keep -join ', ' } else { 'no standby (one node left)' })"
+        return
+    }
+    $add = @($caughtUp | Where-Object { $_ -in $healthy -and $_ -notin $inSync })
+    if ($add) {
+        $target = @($enforced + $add | Select-Object -Unique)
+        Set-Enforced $target
+        if (Confirm-InSync $target) { Set-InSync $target; Write-Log "Commits now wait for: $($target -join ', ')" }
+        else { Set-InSync @($inSync | Where-Object { $_ -in $enforced }); Set-Enforced $enforced; foreach ($name in $add) { $script:good[$name] = 0 } }
+    }
+}
+function Repair-Standbys {
+    foreach ($name in $nodes) {
+        $node = Get-NodeName $name
+        if ((Get-Flush $name) -ge 0) { $script:missing[$name] = 0; continue }
+        $script:missing[$name]++
+        $status = docker inspect $node --format '{{.State.Status}}' 2>$null
+        if ($status -eq 'paused') { docker unpause $node | Out-Null; Write-Log "$name was paused and is resumed" }
+        elseif ($status -eq 'exited' -and $script:missing[$name] % 5 -eq 1) { Write-Log "$name is stopped: starting it"; docker start $node 2>&1 | Out-Null }
+        # Gone, or not following for two minutes: copy it again.
+        if ((-not $status -or $script:missing[$name] -ge 40) -and (Get-Date) -ge $script:nextRebuild[$name]) {
+            $script:nextRebuild[$name] = (Get-Date).AddMinutes(10)
+            Write-Log "$name is copied again from the primary"
+            Invoke-Child @('-Action', 'rebuild', '-Node', $name) | Out-Null
+            $script:missing[$name] = 0
+            return
+        }
+    }
+}
+function Repair-Cdc {
+    try {
+        foreach ($c in @(Get-SlotConnectors)) {
+            $status = Invoke-RestMethod "$ConnectUrl/connectors/$($c.Name)/status" -TimeoutSec 5
+            if ((@($status.connector.state) + @($status.tasks | ForEach-Object { $_.state })) -contains 'FAILED') {
+                Write-Log "CDC ($($c.Name)) had failed: restarting it"
+                Invoke-RestMethod "$ConnectUrl/connectors/$($c.Name)/restart?includeTasks=true&onlyFailed=true" -Method Post -ContentType 'application/json' -TimeoutSec 10 | Out-Null
+            }
+        }
+    }
+    catch { }
+}
+function Restore-Primary([string]$State) {
+    $script:fails++
+    if ($script:fails -eq 1) { Write-Log "The primary is $State" }
+    $restart = $false; $promote = $false
+    switch ($State) {
+        { $_ -in 'stopped', 'absent' } { $restart = $script:fails -in 1, 5; $promote = $script:fails -ge 9 }
+        'damaged' { $promote = $script:fails -ge 2 }
+        'paused' { $restart = $script:fails -eq 2; $promote = $script:fails -ge 9 }
+        'silent' { $restart = $script:fails -eq 5; $promote = $script:fails -ge 20 }
+        'starting' { $promote = $script:fails -ge 40 }
+    }
+    # A primary that keeps failing is replaced instead of restarted again.
+    $script:restarts = @($script:restarts | Where-Object { $_ -gt (Get-Date).AddMinutes(-10) })
+    if ($restart -and $script:restarts.Count -ge 4) { $promote = $true }
+    if ($promote -and (Get-Date) -ge $script:nextFailover) {
+        foreach ($name in @(Get-InSync)) { if (-not (Test-Running (Get-NodeName $name))) { docker start (Get-NodeName $name) 2>&1 | Out-Null; Start-Sleep -Seconds 4 } }
+        if (@(Get-InSync | Where-Object { Test-Running (Get-NodeName $_) }).Count) {
+            Write-Log 'The primary cannot be restarted: promoting a standby'
+            $done = Invoke-Child @('-Action', 'failover')
+            Write-Log $(if ($done) { 'A standby is the primary now' } else { 'The switch failed and is tried again' })
+            $script:nextFailover = (Get-Date).AddSeconds(30)
+            if ($done) { $script:fails = 0; $script:history = @(); $script:restarts = @(); foreach ($n in $nodes) { $script:bad[$n] = 0; $script:good[$n] = 0; $script:missing[$n] = 0; $script:nextRebuild[$n] = Get-Date } }
+            return
+        }
+        Write-Log 'No standby is known to hold all data, so none is promoted. Trying to start the primary.'
+        $script:nextFailover = (Get-Date).AddSeconds(30)
+        $restart = $true
+    }
+    if ($restart) {
+        $script:restarts += Get-Date
+        Write-Log 'Starting the primary'
+        switch ($State) {
+            'absent' { Invoke-Compose up -d --no-deps postgres }
+            'damaged' { }
+            'paused' { docker unpause $Container 2>&1 | Out-Null }
+            'silent' { docker restart -t 10 $Container 2>&1 | Out-Null }
+            default { docker start $Container 2>&1 | Out-Null }
+        }
+    }
+}
+function Start-Watch {
+    if (-not (Test-Auto)) { Stop-WithError 'Automatic mode is off.' }
+    $script:fails = 0; $script:history = @(); $script:restarts = @(); $script:nextFailover = Get-Date
+    $script:bad = @{}; $script:good = @{}; $script:missing = @{}; $script:nextRebuild = @{}
+    foreach ($n in $nodes) { $script:bad[$n] = 0; $script:good[$n] = 0; $script:missing[$n] = 0; $script:nextRebuild[$n] = Get-Date }
+    $script:sqlUser = 'replicator'; $script:sqlTimeout = 8
+    $env:PGPASSWORD = Get-Setting 'REPLICATION_PASSWORD'
+    Write-Log 'Watchdog started'
+    $tick = 0
+    while ($true) {
+        Start-Sleep -Seconds 3
+        $tick++
+        $script:locked = $false
+        try {
+            [IO.File]::WriteAllText($beatFile, (Get-Date -Format 'o'))
+            if (-not (Test-Auto)) { Write-Log 'Automatic mode was turned off: watchdog ends'; return }
+            if (Test-Path -LiteralPath $pauseFile) { $script:fails = 0; continue }
+            docker version --format '{{.Server.Version}}' 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) { $script:fails = 0; $script:history = @(); continue }  # Docker itself is down.
+            $script:locked = Enter-Lock 0
+            if (-not $script:locked) { $script:fails = 0; continue }  # Another action is running.
+            $state = Get-PrimaryState
+            if ($state -eq 'ready') {
+                if ($script:fails) { Write-Log 'The primary answers'; $script:fails = 0; $script:history = @() }
+                Update-InSync
+                Repair-Standbys
+                if ($tick % 10 -eq 0) { Repair-Cdc }
+            }
+            else { Restore-Primary $state }
+        }
+        catch { Write-Log "Check failed: $($_.Exception.Message)" }
+        finally { if ($script:locked) { Exit-Lock } }
+    }
+}
+function Enable-Auto {
+    if ((Get-Value "SELECT count(*) FROM pg_stat_replication WHERE state = 'streaming' AND application_name IN ('standby1','standby2');") -ne '2') { Stop-WithError 'Both standbys must be connected. See -Action status.' }
+    Confirm-Word 'AUTO' 'A watchdog starts with Windows sign-in. It restarts nodes, promotes a standby and copies a lost node again by itself.'
+    foreach ($sql in 'GRANT pg_monitor TO replicator;', 'GRANT SET, ALTER SYSTEM ON PARAMETER synchronous_standby_names, synchronized_standby_slots TO replicator;', 'GRANT EXECUTE ON FUNCTION pg_reload_conf() TO replicator;') { Get-Value $sql | Out-Null }
+    Remove-Item -LiteralPath $pauseFile -Force -ErrorAction SilentlyContinue
+    Set-InSync @()
+    Set-Enforced $nodes
+    if (-not (Confirm-InSync $nodes)) { Set-Sync $syncNames; Stop-WithError 'The standbys did not catch up. Automatic mode is off.' }
+    Set-InSync $nodes
+    Set-Settings @{ SYNC_MODE = 'auto' }
+    $arguments = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Action watch -StackDir `"$StackDir`" -Container $Container -Image $Image -ConnectUrl $ConnectUrl"
+    try {
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
+        # The repeating trigger starts the watchdog again if it was ever closed.
+        $triggers = @((New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)))
+        Register-ScheduledTask -TaskName $TaskName -Action (New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments) -Trigger $triggers -Settings $settings -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) -Force -ErrorAction Stop | Out-Null
+        Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+    }
+    catch { Set-Sync $syncNames; Stop-WithError "The watchdog could not be registered: $($_.Exception.Message) Automatic mode is off." }
+    if (-not (Wait-Until { (Get-BeatAge) -lt 15 } 40)) { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false; Set-Sync $syncNames; Stop-WithError 'The watchdog did not start. Automatic mode is off.' }
+    Write-Host 'Automatic mode is on. The watchdog is running.' -ForegroundColor Green
+}
+function Disable-Auto {
+    Confirm-Word 'MANUAL' 'The watchdog stops. A failed primary stays down until you run -Action failover.'
+    Set-Sync $syncNames
+    try { Stop-ScheduledTask -TaskName $TaskName -ErrorAction Stop; Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop } catch { Write-Host "Task not removed: $($_.Exception.Message)" -ForegroundColor Yellow }
+    Remove-Item -LiteralPath $stateFile, $beatFile, $pauseFile -Force -ErrorAction SilentlyContinue
+    Write-Host 'Manual mode.' -ForegroundColor Green
+}
+function Get-BeatAge { try { ((Get-Date) - [datetime]([IO.File]::ReadAllText($beatFile))).TotalSeconds } catch { 99999 } }
+
 function Get-SlotConnectors {
     $list = @()
     foreach ($c in @(Invoke-RestMethod "$ConnectUrl/connectors" -TimeoutSec 5 | ForEach-Object { $_ })) {
@@ -245,6 +501,7 @@ function Enable-Cluster {
     if ($volume -ne $expected) { Stop-WithError "$Container uses volume '$volume', expected '$expected'." }
     Initialize-AdminPassword
     if ((Get-Value 'SHOW wal_level;') -ne 'logical') { Stop-WithError 'wal_level must be logical.' }
+    if (Test-Auto) { Stop-WithError 'Automatic mode is on. Run -Action manual first.' }
     $databases = Get-Value 'SELECT count(*) FROM pg_database;'
     Confirm-Word 'ENABLE' "$Container restarts once: every application is disconnected for about a minute. Check that no Airflow job is running."
 
@@ -326,9 +583,18 @@ function Show-Status {
         else { Write-Host "$name  not connected" -ForegroundColor Yellow; $problems += "$name is not connected, so CDC waits for it. Check: docker logs $(Get-NodeName $name). If it cannot recover: cluster.ps1 -Action rebuild -Node $name" }
         if ($row -and $row -notlike 'streaming*') { $problems += "$name is still catching up." }
     }
-    foreach ($name in $nodes) { if (Test-Running (Get-NodeName $name)) { $value = Invoke-Sql 'SHOW synchronous_standby_names;' (Get-NodeName $name); if ($value.Text -ne $sync) { $problems += "$name has a different commit mode. Run: cluster.ps1 -Action mode -Mode $(if ($sync) { 'sync' } else { 'async' })" } } }
-    Write-Host ("Commits   {0}" -f $(if ($sync) { 'confirmed by at least one standby' } else { 'NOT confirmed by a standby' }))
-    if (-not $sync) { $problems += 'Commits do not wait for a standby: data can be lost. Run: cluster.ps1 -Action mode -Mode sync' }
+    foreach ($name in $nodes) { if (-not (Test-Auto) -and (Test-Running (Get-NodeName $name))) { $value = Invoke-Sql 'SHOW synchronous_standby_names;' (Get-NodeName $name); if ($value.Text -ne $sync) { $problems += "$name has a different commit mode. Run: cluster.ps1 -Action mode -Mode $(if ($sync) { 'sync' } else { 'async' })" } } }
+    if (Test-Auto) {
+        $list = @(Get-InSync)
+        Write-Host ("Commits   confirmed by: {0}" -f $(if ($list) { $list -join ', ' } else { 'the primary only (one node left)' }))
+        Write-Host ("Watchdog  {0}" -f $(if (Test-Path -LiteralPath $pauseFile) { 'PAUSED' } elseif ((Get-BeatAge) -lt 60) { 'running' } else { 'NOT RUNNING' }))
+        if ($list.Count -eq 0) { $problems += 'One node is left: its data has no second copy until a standby is back.' }
+        if (Test-Path -LiteralPath $pauseFile) { $problems += 'The watchdog is paused. Run: cluster.ps1 -Action resume' }
+        elseif ((Get-BeatAge) -ge 60) { $problems += 'The watchdog is not running. Run: cluster.ps1 -Action auto' }
+    }
+    else { Write-Host ("Commits   {0}" -f $(if ($sync) { 'confirmed by at least one standby' } else { 'NOT confirmed by a standby' })) }
+    if (Test-Auto) { }
+    elseif (-not $sync) { $problems += 'Commits do not wait for a standby: data can be lost. Run: cluster.ps1 -Action mode -Mode sync' }
     elseif ((Get-Streaming) -eq '0') { $problems += 'No standby is connected: writes are waiting. Start a standby, or run: cluster.ps1 -Action mode -Mode async' }
     foreach ($row in (Get-Value "SELECT slot_name || '|' || slot_type || '|' || active || '|' || COALESCE(wal_status, '') || '|' || failover || '|' || pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) FROM pg_replication_slots ORDER BY 1;") -split "`n") {
         if (-not $row.Trim()) { continue }
@@ -355,7 +621,7 @@ function Test-Cluster {
     function Check([string]$Name, [bool]$Ok) { if ($Ok) { Write-Host "PASS  $Name" -ForegroundColor Green } else { Write-Host "FAIL  $Name" -ForegroundColor Red; $script:failed++ } }
     $table = 'cluster_test_' + (Get-Random -Maximum 1000000)
     Check 'The primary accepts writes' ((Get-Value 'SELECT pg_is_in_recovery();') -eq 'f')
-    Check 'Commits wait for a standby' ((Get-Value 'SHOW synchronous_standby_names;') -eq $syncNames -and (Get-Value 'SHOW synchronous_commit;') -in 'on', 'remote_apply')
+    Check 'Commits wait for a standby' ((Get-Value 'SHOW synchronous_standby_names;') -eq $(if (Test-Auto) { Get-SyncText $nodes } else { $syncNames }) -and (Get-Value 'SHOW synchronous_commit;') -in 'on', 'remote_apply')
     Check 'CDC does not read ahead of the standbys' ((Get-Value 'SHOW synchronized_standby_slots;') -eq ($nodes -join ', '))
     Check 'Two standbys confirm commits' ((Get-Value "SELECT count(*) FROM pg_stat_replication WHERE sync_state = 'quorum' AND state = 'streaming';") -eq '2')
     try {
@@ -363,7 +629,8 @@ function Test-Cluster {
         foreach ($name in $nodes) {
             $on = Get-NodeName $name
             Check "$name receives it" (Wait-Until { (Get-Value "SELECT v FROM $table;" $on) -eq 'ok' } 15)
-            Check "$name would confirm commits after a failover" ((Get-Value 'SHOW synchronous_standby_names;' $on) -eq $syncNames)
+            if (Test-Auto) { Check "$name holds every confirmed commit" ($name -in @(Get-InSync)) }
+            else { Check "$name would confirm commits after a failover" ((Get-Value 'SHOW synchronous_standby_names;' $on) -eq $syncNames) }
             Check "$name refuses writes" (-not (Invoke-Sql "INSERT INTO $table VALUES ('no');" $on).Ok)
             Check "$name has every database" ((Get-Value 'SELECT count(*) FROM pg_database;' $on) -eq (Get-Value 'SELECT count(*) FROM pg_database;'))
             Check "$name enforces the password policy" ((Get-Value 'SHOW credcheck.password_min_length;' $on) -eq '14')
@@ -375,6 +642,7 @@ function Test-Cluster {
         if (-not $slot.Trim()) { continue }
         foreach ($name in $nodes) { Check "Slot $($slot.Trim()) is copied to $name" (Wait-Until { (Get-Value "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '$($slot.Trim())' AND synced AND NOT temporary;" (Get-NodeName $name)) -eq '1' } 300) }
     }
+    if (Test-Auto) { Check 'The watchdog is running' ((Get-BeatAge) -lt 60 -and -not (Test-Path -LiteralPath $pauseFile)) }
     Check 'Replication needs a password' ((Get-Value "SELECT count(*) FROM pg_hba_file_rules WHERE auth_method = 'trust';") -eq '0')
     if ($script:failed) { $script:exitCode = 1; Write-Host "$($script:failed) failed" -ForegroundColor Red } else { Write-Host 'All checks passed' -ForegroundColor Green }
 }
@@ -382,14 +650,20 @@ function Test-Cluster {
 function Invoke-Failover {
     $running = @($nodes | Where-Object { Test-Running (Get-NodeName $_) })
     if (-not $running) { Stop-WithError 'No standby is running.' }
+    $isAuto = Test-Auto
+    if ($isAuto -and -not $AllowDataLoss) {
+        $running = @($running | Where-Object { $_ -in @(Get-InSync) })
+        if (-not $running) { Stop-WithError 'No running standby is known to hold every confirmed commit. Start the primary. Nothing changed.' }
+    }
     Initialize-AdminPassword (Get-NodeName $running[0])
     $primaryUp = (Test-Running $Container) -and (Invoke-Sql 'SELECT 1;').Ok
+    if ($Auto -and $primaryUp) { Stop-WithError 'The primary answers. Nothing changed.' }
     $state = if ($primaryUp) { 'The primary is running: this is a planned switch.' } else { 'The primary is not answering.' }
     Confirm-Word 'FAILOVER' "$state Applications are disconnected for about a minute."
 
     $cdcStopped = Stop-Connectors
     if (-not $cdcStopped) {
-        if (-not $AllowDataLoss) { Resume-Connectors; Stop-WithError "CDC could not be stopped at $ConnectUrl. Start Kafka Connect, or stop it completely and use -AllowDataLoss (CDC only: check it afterwards). Nothing changed." }
+        if (-not $AllowDataLoss -and -not $Auto) { Resume-Connectors; Stop-WithError "CDC could not be stopped at $ConnectUrl. Start Kafka Connect, or stop it completely and use -AllowDataLoss (CDC only: check it afterwards). Nothing changed." }
         Write-Host 'CDC could not be stopped. Check it afterwards.' -ForegroundColor Yellow
     }
     $slots = @($script:stopped | ForEach-Object { $_.Slot })
@@ -418,7 +692,7 @@ function Invoke-Failover {
     }
     if (-not $positions) { & $undo; Stop-WithError 'No standby can be read. Nothing changed.' }
     # With one standby missing, the missing one may be the only holder of the last commits.
-    if ($positions.Count -lt 2 -and -not $AllowDataLoss -and -not $primaryUp) {
+    if ($positions.Count -lt 2 -and -not $AllowDataLoss -and -not $primaryUp -and -not $isAuto) {
         Resume-Connectors
         Stop-WithError "Only $($positions[0].Name) can be read, so the last confirmed commits may be missing from it. Start the other standby, or start $Container again (docker start $Container). Use -AllowDataLoss only if neither can be recovered. Nothing changed."
     }
@@ -435,7 +709,9 @@ function Invoke-Failover {
     $chosen = ($positions | Sort-Object Position, Cdc -Descending | Select-Object -First 1).Name
     $chosenContainer = Get-NodeName $chosen
     # Set before the promotion, so the new primary never accepts an unconfirmed commit.
-    try { Set-NodeSync $chosenContainer $(if ((Get-Setting 'SYNC_MODE') -eq 'async') { '' } else { $syncNames }) } catch { & $undo; Stop-WithError $_.Exception.Message }
+    $others = @($positions | Where-Object { $_.Name -ne $chosen } | ForEach-Object { $_.Name })
+    if ($isAuto) { Set-InSync @() }
+    try { Set-NodeSync $chosenContainer $(if ($isAuto) { Get-SyncText $others } elseif ((Get-Setting 'SYNC_MODE') -eq 'async') { '' } else { $syncNames }) } catch { & $undo; Stop-WithError $_.Exception.Message }
     Write-Step "Promoting $chosen"
     docker exec -u postgres $chosenContainer pg_ctl promote -w -t 60 -D /var/lib/postgresql/data | Out-Null
     if ($LASTEXITCODE -ne 0) { & $undo; Stop-WithError "$chosen could not be promoted. $(if ($primaryUp) {'The old primary was started again.'})" }
@@ -452,7 +728,7 @@ function Invoke-Failover {
     if (Test-Running (Get-NodeName $other)) {
         if (-not (Wait-Until { (Get-Streaming) -eq '1' } 60)) { Write-Host "$other has not reconnected. Rebuild it: cluster.ps1 -Action rebuild -Node $other" -ForegroundColor Yellow }
     }
-    if ((Get-Setting 'SYNC_MODE') -ne 'async') { Set-CdcLimit $syncNames }
+    if ($isAuto) { Set-CdcLimit $others } elseif ((Get-Setting 'SYNC_MODE') -ne 'async') { Set-CdcLimit $nodes }
     foreach ($c in $script:stopped) {
         if (Test-SlotCopies $Container @($c.Slot)) { continue }
         # Without the position CDC reads the tables again. Deletes made in between are missed.
@@ -464,8 +740,8 @@ function Invoke-Failover {
     Write-Host "$chosen is now the primary, still named $Container." -ForegroundColor Green
     Write-Host "The old primary data is kept in volume $oldVolume."
     Write-Host "Next: cluster.ps1 -Action rebuild -Node $chosen"
-    Write-Host 'CDC waits until both standbys run again.'
-    if ((Get-Streaming) -eq '0') { Write-Host 'No standby is connected, so writes wait. Rebuild now, or run: cluster.ps1 -Action mode -Mode async' -ForegroundColor Yellow }
+    if (-not $isAuto) { Write-Host 'CDC waits until both standbys run again.' }
+    if (-not $isAuto -and (Get-Streaming) -eq '0') { Write-Host 'No standby is connected, so writes wait. Rebuild now, or run: cluster.ps1 -Action mode -Mode async' -ForegroundColor Yellow }
 }
 
 function Invoke-Rebuild {
@@ -478,6 +754,7 @@ function Invoke-Rebuild {
 
 function Disable-Cluster {
     if ((Get-Value 'SELECT pg_is_in_recovery();') -ne 'f') { Stop-WithError "$Container is not a primary." }
+    if (Test-Auto) { Stop-WithError 'Run -Action manual first.' }
     Confirm-Word 'DISABLE' 'The standbys are removed and data is kept on one server only. Volumes are kept.'
     Set-Sync ''
     Set-Settings @{ STANDBY_COUNT = '0' }
@@ -491,7 +768,8 @@ function Disable-Cluster {
 
 $exitCode = 0
 if ($Action -ne 'enable' -and -not (Test-Enabled)) { Stop-WithError 'The cluster is not enabled.' }
-if ($Action -notin 'enable', 'failover') { Initialize-AdminPassword }
+if ($Action -in 'enable', 'failover', 'rebuild', 'mode', 'slots', 'disable', 'auto', 'manual') { if (-not (Enter-Lock 180)) { Stop-WithError 'Another cluster action is running. Try again in a few minutes.' } }
+if ($Action -notin 'enable', 'failover', 'watch', 'pause', 'resume') { Initialize-AdminPassword }
 try {
     switch ($Action) {
         'enable' { Enable-Cluster }
@@ -500,6 +778,7 @@ try {
         'failover' { Invoke-Failover }
         'rebuild' { Invoke-Rebuild }
         'mode' {
+            if (Test-Auto) { Stop-WithError 'Automatic mode decides this. Use -Action manual first.' }
             if (-not $Mode) { Stop-WithError 'Give -Mode sync or -Mode async.' }
             if ($Mode -eq 'async') { Confirm-Word 'ASYNC' 'Commits stop waiting for a standby. If the primary is lost, the latest data can be lost.'; Set-Sync '' }
             elseif ((Get-Streaming) -eq '0') { Stop-WithError 'No standby is connected: writes would wait.' }
@@ -508,6 +787,18 @@ try {
         }
         'slots' { Set-FailoverSlots; Restore-Connectors; Write-Host 'Done.' -ForegroundColor Green }
         'disable' { Disable-Cluster }
+        'auto' { Enable-Auto }
+        'manual' { if (-not (Test-Auto)) { Stop-WithError 'Automatic mode is off.' }; Disable-Auto }
+        'watch' {
+            # A second watchdog ends at once, so the repeating task is harmless.
+            $id = [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash($utf8.GetBytes($StackDir.ToLower()))) -replace '-', ''
+            $single = New-Object Threading.Mutex($false, "Local\PostgresClusterWatch-$id")
+            $first = $true
+            try { $first = $single.WaitOne(0) } catch [Threading.AbandonedMutexException] { }
+            if ($first) { Start-Watch }
+        }
+        'pause' { [IO.File]::WriteAllText($pauseFile, (Get-Date -Format 's')); Enter-Lock 120 | Out-Null; Write-Host 'The watchdog is paused: a failed node stays down.' -ForegroundColor Yellow }
+        'resume' { Remove-Item -LiteralPath $pauseFile -Force -ErrorAction SilentlyContinue; Write-Host 'The watchdog is active.' -ForegroundColor Green }
     }
 }
 catch { Stop-WithError $_.Exception.Message }

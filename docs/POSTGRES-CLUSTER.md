@@ -13,7 +13,7 @@ One primary (master) and two standbys (slaves) for the shared `postgres-lab` ser
  port 5433, read only     port 5434, read only
 ```
 
-A commit is confirmed to the application only after **at least one standby** has also written it to disk. If the primary is lost, every confirmed commit exists on a standby.
+A commit is confirmed to the application only after **at least one standby** (automatic mode: every healthy standby) has also written it to disk. If the primary is lost, every confirmed commit exists on a standby.
 
 ## 1. What it protects against
 
@@ -21,13 +21,43 @@ A commit is confirmed to the application only after **at least one standby** has
 |---|---|
 | Primary crashes, or its data is damaged or deleted | Yes: no confirmed data is lost |
 | One standby fails | Yes: work continues. CDC waits until it returns or is rebuilt, then catches up |
-| Both standbys fail | No data is lost, but **writes wait** until one returns |
+| Both standbys fail | Automatic mode: the primary continues alone. Manual mode: **writes wait** until one returns |
 | Someone deletes rows or drops a table | **No**: the change is copied to the standbys. Use backups |
 | The computer, its disk or Docker's data is lost | **No**: all three copies are on one disk. Needs a standby on another machine, or backups stored elsewhere |
 
-Failover is started by a person, not automatically. Automatic failover needs a voting service on separate machines to be safe.
+In manual mode a person starts the failover. In **automatic mode** (section 2) the cluster keeps working by itself while any node holding all data is left.
 
-## 2. Operations
+## 2. Automatic mode
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\database\cluster\cluster.ps1 -Action auto
+```
+
+A watchdog runs as a Windows scheduled task (`PostgresClusterWatchdog`) while you are signed in, checks every few seconds and acts:
+
+| Event | What it does |
+|---|---|
+| A standby stops | Commits stop waiting for it; it is started, or copied again after two minutes |
+| Both standbys stop | The primary continues alone; both are started |
+| The primary stops | It is started again: the fastest way, and nothing is lost |
+| The primary cannot start, or its data is damaged | A standby is promoted and the lost node is copied again |
+| The primary and one standby are lost together | The other standby is promoted |
+| CDC failed | Its connector is restarted |
+
+**All healthy standbys confirm every commit**, so any one of them can take over. The list of standbys that hold everything is in `b. postgres-db\cluster-state.json`; only those are promoted.
+
+Limits:
+
+- **While one node is alone, its data has no second copy.** If its data is then destroyed too, the old standbys are *not* promoted, because confirmed data would be lost without anyone knowing. Use `-Action failover -AllowDataLoss` only when the data cannot be recovered.
+- Work pauses during a switch: see the results in section 5. A save that is running at that moment fails and must be repeated.
+- A frozen (not stopped) standby holds saves for about 40 seconds until it is dropped.
+- Nothing runs before you sign in to Windows, or while the computer sleeps.
+- **Before maintenance run `-Action pause`, then `-Action resume`.** Otherwise a node you stop is started again.
+- The watchdog signs in as `replicator`, which is not an administrator but can copy all data, and it changes `b. postgres-db\.env`.
+- Each copy uses a new volume. Remove old ones now and then: compare `docker volume ls` with the three names in `.env`.
+- Log: `b. postgres-db\cluster-watchdog.log`. Back to manual: `-Action manual`.
+
+## 3. Operations
 
 ```powershell
 $c = '.\database\cluster\cluster.ps1'
@@ -45,7 +75,9 @@ Every action asks for the `postgres` password and does not store it.
 | Copy a standby again | `-Action rebuild -Node standby1` |
 | Stop or resume waiting for standbys | `-Action mode -Mode async` or `sync` |
 | Prepare CDC for failover, or restart it when it failed | `-Action slots` |
-| Back to one server | `-Action disable` |
+| Automatic mode on, off | `-Action auto`, `-Action manual` |
+| Hold the watchdog for maintenance | `-Action pause`, `-Action resume` |
+| Back to one server | `-Action disable` (manual mode) |
 
 ### First setup
 
@@ -53,7 +85,7 @@ Every action asks for the `postgres` password and does not store it.
 2. Run `-Action enable`. It backs up every database, creates the `replicator` account, restarts the server, copies both standbys, updates the Debezium connector and turns on confirmed commits. If a step fails it goes back to the single server.
 3. Wait about five minutes, then run `-Action test`.
 
-### The primary failed
+### The primary failed (manual mode)
 
 1. If `docker start postgres-lab` brings it back, stop here: that loses nothing.
 2. Run `-Action failover`. It stops the old primary, picks the standby with the most data and promotes it. Applications reconnect by themselves: the name and port do not change.
@@ -64,7 +96,7 @@ A planned switch is refused until the CDC position is copied to the standbys. If
 
 Failover is refused when the primary is dead and only one standby can be read, because the missing one may hold the last commits. Use `-AllowDataLoss` only when neither the other standby nor the primary can be recovered.
 
-### Writes are waiting
+### Writes are waiting (manual mode)
 
 Both standbys are down. Start one: `docker start postgres-standby1`. If none can start, `-Action mode -Mode async` lets work continue **without protection**; rebuild a standby, then `-Action mode -Mode sync`.
 
@@ -72,7 +104,7 @@ Both standbys are down. Start one: `docker start postgres-standby1`. If none can
 
 On a quiet day, run `-Action failover` while the primary is running (a planned switch), then `rebuild` and `test`. A recovery that is never practised should not be relied on.
 
-## 3. Notes
+## 4. Notes
 
 - **Never edit the volume names in `b. postgres-db\.env`.** `PRIMARY_VOLUME` says which copy is the current one and changes after a failover. A wrong name is refused and never starts an empty server.
 - **Volumes are never deleted by the script.** After a failover the old primary stays in its volume. When you are sure it is not needed: `docker volume ls`, then `docker volume rm <name>`.
@@ -88,7 +120,7 @@ On a quiet day, run `-Action failover` while the primary is running (a planned s
 - **After a failover CDC may send some events twice.** The warehouse removes duplicates by key.
 - **Local replication connections now need a password.** Before, anyone inside the container could copy the server.
 
-## 4. Testing
+## 5. Testing
 
 `-Action test` is safe at any time: it creates one temporary table and removes it.
 
@@ -106,9 +138,22 @@ Tested on 1 December 2026 on a separate copy with the same image, Kafka and Debe
 | Wrong or empty volume | Refused, server untouched |
 | All containers killed and started | Cluster returns |
 
+Automatic mode, nobody intervening, rows written continuously (93,079 confirmed, none lost, all in Kafka):
+
+| Failure | Saving works again after |
+|---|---|
+| Standby stopped or killed | 5 to 15 seconds |
+| Standby frozen | 40 seconds |
+| Both standbys killed | 7 seconds |
+| Primary stopped, killed or frozen | 5 to 16 seconds |
+| Primary container deleted | 15 seconds |
+| Primary data destroyed | 34 to 54 seconds, another node promoted |
+| Primary destroyed and a standby deleted together | 41 seconds, the last node promoted |
+| Primary destroyed while alone | Stays down: an old standby is not promoted |
+
 Not tested: losing the computer or disk (not protected), and Airflow jobs during a switch.
 
-## 5. Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Cause | Action |
 |---|---|---|
