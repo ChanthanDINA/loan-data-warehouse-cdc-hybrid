@@ -1,17 +1,19 @@
 # PostgreSQL Cluster
 
-One primary (master) and two standbys (slaves) for the shared `postgres-lab` server. Run every command in PowerShell from the project root.
+One primary (master) and two standbys (slaves). The cluster is its own Compose project, `dlp-postgres`, run from `C:\DataEngineering\postgres-cluster` (its `compose.yaml` and `.env`) with the overlays in `database/`. Run every command in PowerShell from the project root.
 
 ```text
  Portal, Airflow, Debezium, DBeaver
                 |
                 v
-      postgres-lab  (primary, port 5432)
+      dlp-postgres-primary  (primary, port 5432)
           |                     |
           v                     v
- postgres-standby1        postgres-standby2
- port 5433, read only     port 5434, read only
+ dlp-postgres-standby1   dlp-postgres-standby2
+ port 5433, read only    port 5434, read only
 ```
+
+Clients connect to the network name `postgres` on the network `dlp-database`; it always belongs to the primary. For existing clients the primary also answers as `postgres-lab` on the network `postgres-db_default`, which Airflow uses.
 
 A commit is confirmed to the application only after **at least one standby** (automatic mode: every healthy standby) has also written it to disk. If the primary is lost, every confirmed commit exists on a standby.
 
@@ -33,7 +35,7 @@ In manual mode a person starts the failover. In **automatic mode** (section 2) t
 powershell -NoProfile -ExecutionPolicy Bypass -File .\database\cluster\cluster.ps1 -Action auto
 ```
 
-A watchdog runs as a Windows scheduled task (`PostgresClusterWatchdog`) while you are signed in, checks every few seconds and acts:
+A watchdog runs as a Windows scheduled task (`DlpPostgresWatchdog`) while you are signed in, checks every few seconds and acts:
 
 | Event | What it does |
 |---|---|
@@ -44,7 +46,7 @@ A watchdog runs as a Windows scheduled task (`PostgresClusterWatchdog`) while yo
 | The primary and one standby are lost together | The other standby is promoted |
 | CDC failed | Its connector is restarted |
 
-**All healthy standbys confirm every commit**, so any one of them can take over. The list of standbys that hold everything is in `b. postgres-db\cluster-state.json`; only those are promoted.
+**All healthy standbys confirm every commit**, so any one of them can take over. The list of standbys that hold everything is in `postgres-cluster\cluster-state.json`; only those are promoted.
 
 Limits:
 
@@ -53,9 +55,9 @@ Limits:
 - A frozen (not stopped) standby holds saves for about 40 seconds until it is dropped.
 - Nothing runs before you sign in to Windows, or while the computer sleeps.
 - **Before maintenance run `-Action pause`, then `-Action resume`.** Otherwise a node you stop is started again.
-- The watchdog signs in as `replicator`, which is not an administrator but can copy all data, and it changes `b. postgres-db\.env`.
+- The watchdog signs in as `replicator`, which is not an administrator but can copy all data, and it changes `postgres-cluster\.env`.
 - Each copy uses a new volume. Remove old ones now and then: compare `docker volume ls` with the three names in `.env`.
-- Log: `b. postgres-db\cluster-watchdog.log`. Back to manual: `-Action manual`.
+- Log: `postgres-cluster\cluster-watchdog.log`. Back to manual: `-Action manual`.
 
 ## 3. Operations
 
@@ -87,7 +89,7 @@ Every action asks for the `postgres` password and does not store it.
 
 ### The primary failed (manual mode)
 
-1. If `docker start postgres-lab` brings it back, stop here: that loses nothing.
+1. If `docker start dlp-postgres-primary` brings it back, stop here: that loses nothing.
 2. Run `-Action failover`. It stops the old primary, picks the standby with the most data and promotes it. Applications reconnect by themselves: the name and port do not change.
 3. Run the `rebuild` command it shows. Until then only one standby is left: CDC waits, and if that standby stops, writes wait too.
 4. Run `-Action test`. Check the portal, the CDC Control Room and Airflow.
@@ -98,7 +100,7 @@ Failover is refused when the primary is dead and only one standby can be read, b
 
 ### Writes are waiting (manual mode)
 
-Both standbys are down. Start one: `docker start postgres-standby1`. If none can start, `-Action mode -Mode async` lets work continue **without protection**; rebuild a standby, then `-Action mode -Mode sync`.
+Both standbys are down. Start one: `docker start dlp-postgres-standby1`. If none can start, `-Action mode -Mode async` lets work continue **without protection**; rebuild a standby, then `-Action mode -Mode sync`.
 
 ### Monthly drill
 
@@ -106,10 +108,10 @@ On a quiet day, run `-Action failover` while the primary is running (a planned s
 
 ## 4. Notes
 
-- **Never edit the volume names in `b. postgres-db\.env`.** `PRIMARY_VOLUME` says which copy is the current one and changes after a failover. A wrong name is refused and never starts an empty server.
+- **Never edit the volume names in `postgres-cluster\.env`.** `PRIMARY_VOLUME` says which copy is the current one and changes after a failover. A wrong name is refused and never starts an empty server.
 - **Volumes are never deleted by the script.** After a failover the old primary stays in its volume. When you are sure it is not needed: `docker volume ls`, then `docker volume rm <name>`.
 - **The `.env` file now holds the replication password.** Keep it private. `disable` then `enable` creates a new one.
-- **Do not run `docker image prune -a` on the server image.** `postgres-lab-policy:17` exists only on this computer. `enable` and `apply.ps1` rebuild it.
+- **Do not run `docker image prune -a` on the server image.** `dlp-postgres:17` exists only on this computer. `enable` and `apply.ps1` rebuild it.
 - **The standbys can be read** on ports 5433 and 5434, with the same accounts. Useful for reports.
 - **Server settings (`ALTER SYSTEM`, `pg_hba.conf`) are not replicated.** Change them on all three nodes, or rebuild the standbys. The script does this for the commit mode.
 - **The list of old passwords is not replicated** (it is a file). After a failover, passwords used since the last `rebuild` may be accepted again. Passwords themselves, expiry and rules are replicated. Locks are kept in memory, per node.
@@ -160,9 +162,9 @@ Not tested: losing the computer or disk (not protected), and Airflow jobs during
 | Portal hangs when saving | No standby is connected | See "Writes are waiting" |
 | `standby is not connected` | Stopped, or too far behind | `docker start`, then `rebuild` |
 | `Not a standby copy` in a standby's log | It waits for a rebuild after a failover | `-Action rebuild -Node ...` |
-| `The volume holds no primary data` | Wrong `PRIMARY_VOLUME` | Restore it in `b. postgres-db\.env` |
+| `The volume holds no primary data` | Wrong `PRIMARY_VOLUME` | Restore it in `postgres-cluster\.env` |
 | `Slot is not yet copied` | The slot has not moved yet | Wait five minutes, then `-Action slots` |
 | `external volume not found` | A volume was deleted or misspelled | Correct `.env`, or `rebuild` that standby |
-| `No such image: postgres-lab-policy:17` | Image was cleaned up | `docker build -t postgres-lab-policy:17 database\password_policy` |
+| `No such image: dlp-postgres:17` | Image was cleaned up | `docker build -t dlp-postgres:17 database\password_policy` |
 | CDC has failed, for example after a refused failover | It tried to connect while the primary was down | `-Action slots` |
 | CDC runs but nothing arrives | It waits for a standby that is down | Start or `rebuild` that standby |

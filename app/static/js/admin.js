@@ -19,7 +19,7 @@ const ROLE_HELP = {
     CREDIT_MANAGER: ['Credit Manager', 'Approves or rejects applications submitted by others.'],
     LOAN_OPERATIONS: ['Loan Operations', 'Disburses approved applications.'],
     ANALYST: ['Analyst', 'Views applications and analytics. Cannot change anything.'],
-    DEMO: ['Training User', 'Practises submitting applications.']
+    DEMO: ['Demo User', 'Tries the portal with demo data.']
 };
 
 // Only permissions the API enforces are offered.

@@ -4,10 +4,10 @@
 #   .\apply.ps1             apply
 #   .\apply.ps1 -Remove     go back to the original server
 param(
-    [string]$ComposeFile = 'C:\DataEngineering\b. postgres-db\compose.yaml',
-    [string]$Project = 'postgres-db',
-    [string]$Container = 'postgres-lab',
-    [string]$Image = 'postgres-lab-policy:17',
+    [string]$ComposeFile = 'C:\DataEngineering\postgres-cluster\compose.yaml',
+    [string]$Project = 'dlp-postgres',
+    [string]$Container = 'dlp-postgres-primary',
+    [string]$Image = 'dlp-postgres:17',
     [switch]$Remove,
     [switch]$Yes
 )

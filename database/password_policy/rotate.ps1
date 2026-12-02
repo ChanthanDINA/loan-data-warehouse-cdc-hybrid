@@ -3,13 +3,13 @@
 # services that use them, and checks them. If a check fails, the old passwords
 # and files are put back. Passwords are never displayed.
 param(
-    [string]$Container = 'postgres-lab',
+    [string]$Container = 'dlp-postgres-primary',
     [string]$EnvFile = (Join-Path $PSScriptRoot '..\..\.env'),
     [string]$ConnectorFile = (Join-Path $PSScriptRoot '..\..\cdc\connect\connector-secrets.properties'),
     [string]$PortalUrl = 'http://localhost:8000',
     [string]$ConnectUrl = 'http://localhost:8083',
     [scriptblock]$RestartServices = {
-        docker compose --project-directory (Join-Path $PSScriptRoot '..\..') up -d --no-deps --no-build app
+        docker compose --project-directory (Join-Path $PSScriptRoot '..\..') up -d --no-deps --no-build portal
         # The container name differs between Compose versions of this project.
         docker restart (docker ps -q --filter 'label=com.docker.compose.service=connect' --filter 'label=com.docker.compose.project=loan-data-warehouse-cdc-hybrid') | Out-Null
     },

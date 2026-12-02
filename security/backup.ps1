@@ -11,10 +11,10 @@ param(
     [string]$Protect,
     [switch]$ListPlain,
     [string]$Database = 'loan_oltp',
-    [string]$Container = 'postgres-lab',
+    [string]$Container = 'dlp-postgres-primary',
     [string]$OutDir = (Join-Path $PSScriptRoot '..\backups'),
     [string]$EnvFile = (Join-Path $PSScriptRoot '..\.env'),
-    [string]$Image = 'postgres-lab-policy:17'
+    [string]$Image = 'dlp-postgres:17'
 )
 $cert = Join-Path $PSScriptRoot 'certs\backup.crt'
 $originalPassword = $env:PGPASSWORD

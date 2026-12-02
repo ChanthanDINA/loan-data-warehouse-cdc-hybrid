@@ -1,35 +1,34 @@
-import os
-import subprocess
-import sys
-import logging
-import json
 import hashlib
 import hmac
-import secrets
+import json
+import logging
+import os
 import re
+import secrets
 import smtplib
 import ssl
-from email.message import EmailMessage
+import subprocess
+import sys
 from contextvars import ContextVar
-from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from typing import Optional
+from email.message import EmailMessage
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Depends, Request, BackgroundTasks
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
+from jose import JWTError, jwt
 from pydantic import BaseModel, ConfigDict, Field
-from jose import jwt, JWTError
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
 import activity_alerts
-import pii
 import cdc_monitor
 import loan_policy
+import pii
 import portfolio_analytics
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -44,12 +43,7 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL is required; configure it through the local environment")
 
-engine = create_engine(
-    DATABASE_URL,
-    pool_pre_ping=True,
-    pool_size=5,
-    max_overflow=10
-)
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=5, max_overflow=10)
 
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 if not JWT_SECRET_KEY or len(JWT_SECRET_KEY) < 32:
@@ -77,7 +71,7 @@ if not BOOTSTRAP_USERNAME or len(BOOTSTRAP_PASSWORD) < 14:
     raise RuntimeError("Set APP_BOOTSTRAP_USERNAME and APP_BOOTSTRAP_PASSWORD (minimum 14 characters)")
 
 bearer_scheme = HTTPBearer(auto_error=False)
-app = FastAPI(title="Digital Lending API", version="2.1.0")
+app = FastAPI(title="Digital Loan Portal API", version=os.getenv("DLP_VERSION", "1.0.0"))
 
 # Filled by the endpoint so the activity record can name the loan it changed.
 activity_detail = ContextVar("activity_detail", default=None)
@@ -85,7 +79,6 @@ activity_detail = ContextVar("activity_detail", default=None)
 
 def describe_activity(method: str, path: str, status_code: int):
     """Translate API routes into readable business activities for the audit trail."""
-    parts = [part for part in path.strip("/").split("/") if part]
     target_id = None
     target_type = "Platform function"
 
@@ -142,15 +135,15 @@ def describe_activity(method: str, path: str, status_code: int):
     elif path.startswith("/api/analytics"):
         target_type = "Portfolio analytics"
         labels = {"GET": ("Viewed portfolio analytics", "View")}
-    elif path.startswith("/api/cdc/playground"):
-        target_type = "CDC playground"
-        match = re.search(r"/playground/(\d+)", path)
+    elif path.startswith("/api/cdc/demo"):
+        target_type = "CDC live demo"
+        match = re.search(r"/demo/(\d+)", path)
         target_id = match.group(1) if match else None
         labels = {
-            "GET": ("Viewed CDC playground", "View"),
-            "POST": ("Inserted playground record", "Create"),
-            "PUT": ("Updated playground record", "Edit"),
-            "DELETE": ("Deleted playground record", "Delete"),
+            "GET": ("Viewed CDC live demo", "View"),
+            "POST": ("Inserted demo record", "Create"),
+            "PUT": ("Updated demo record", "Edit"),
+            "DELETE": ("Deleted demo record", "Delete"),
         }
     elif path.startswith("/api/cdc"):
         target_type = "CDC pipeline"
@@ -211,9 +204,7 @@ def record_user_activity(token, method, path, status_code, ip_address, user_agen
     except (JWTError, TypeError, ValueError):
         return  # Expired or forged tokens have no identity to audit.
     try:
-        action, activity_label, target_type, target_id, summary = describe_activity(
-            method, path, status_code
-        )
+        action, activity_label, target_type, target_id, summary = describe_activity(method, path, status_code)
         with engine.begin() as connection:
             if detail and status_code < 400:
                 target_id = target_id or detail.get("id")
@@ -222,7 +213,8 @@ def record_user_activity(token, method, path, status_code, ip_address, user_agen
             elif target_id and target_type in ACTIVITY_NAMES:
                 name = connection.execute(text(ACTIVITY_NAMES[target_type]), {"id": target_id}).scalar()
                 summary = f"{activity_label} · {name}" if name else summary
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 INSERT INTO app_activity_audit
                     (user_id, username, role, action, resource,
                      activity_label, target_type, target_id, summary,
@@ -231,12 +223,20 @@ def record_user_activity(token, method, path, status_code, ip_address, user_agen
                        :activity_label, :target_type, :target_id, :summary,
                        :status, :ip, :agent
                 FROM app_users WHERE user_id=:uid
-            """), {
-                "uid": uid, "action": action, "resource": path[:255],
-                "activity_label": activity_label, "target_type": target_type,
-                "target_id": target_id, "summary": summary, "status": status_code,
-                "ip": ip_address, "agent": user_agent
-            })
+            """),
+                {
+                    "uid": uid,
+                    "action": action,
+                    "resource": path[:255],
+                    "activity_label": activity_label,
+                    "target_type": target_type,
+                    "target_id": target_id,
+                    "summary": summary,
+                    "status": status_code,
+                    "ip": ip_address,
+                    "agent": user_agent,
+                },
+            )
     except Exception:
         logger.exception("Unable to record API activity audit event")
 
@@ -274,20 +274,33 @@ async def capture_user_activity(request: Request, call_next):
 
     # Login and audit-reader requests are excluded. Login outcomes are recorded by
     # the authentication audit. No request bodies, query strings, or credentials are stored.
-    if (path.startswith("/api/")
-            and path not in {"/api/auth/login", "/api/auth/refresh",
-                             "/api/admin/auth-audit", "/api/admin/activity-audit",
-                             "/api/admin/alerts", "/api/admin/alerts/read",
-                             # Polled by the Control Room; opening an event is audited.
-                             "/api/cdc/status", "/api/cdc/activity", "/api/cdc/events"}
-            and not path.endswith("/trace")
-            and request.method not in {"OPTIONS", "HEAD"}):
+    if (
+        path.startswith("/api/")
+        and path
+        not in {
+            "/api/auth/login",
+            "/api/auth/refresh",
+            "/api/admin/auth-audit",
+            "/api/admin/activity-audit",
+            "/api/admin/alerts",
+            "/api/admin/alerts/read",
+            # Polled by the Control Room; opening an event is audited.
+            "/api/cdc/status",
+            "/api/cdc/activity",
+            "/api/cdc/events",
+        }
+        and not path.endswith("/trace")
+        and request.method not in {"OPTIONS", "HEAD"}
+    ):
         authorization = request.headers.get("authorization", "")
         if authorization.lower().startswith("bearer "):
             # Synchronous database work must not block the event loop.
             await run_in_threadpool(
                 record_user_activity,
-                authorization.split(" ", 1)[1], request.method, path, response.status_code,
+                authorization.split(" ", 1)[1],
+                request.method,
+                path,
+                response.status_code,
                 request.client.host if request.client else None,
                 request.headers.get("user-agent", "")[:1000],
                 detail,
@@ -295,16 +308,13 @@ async def capture_user_activity(request: Request, call_next):
     return response
 
 
-app.mount(
-    "/static",
-    StaticFiles(directory="static"),
-    name="static"
-)
+app.mount("/static", StaticFiles(directory="static"), name="static")
 
 
 # ============================================================
 # PYDANTIC MODELS
 # ============================================================
+
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=80)
@@ -318,11 +328,7 @@ class LoanCreate(BaseModel):
     phone: str = Field(min_length=6, max_length=30)
     city: str = Field(min_length=2, max_length=100)
     product_code: str
-    loan_amount: Decimal = Field(
-        gt=0,
-        le=Decimal("10000000"),
-        decimal_places=2
-    )
+    loan_amount: Decimal = Field(gt=0, le=Decimal("10000000"), decimal_places=2)
     tenor_months: int = Field(ge=1, le=120)
     loan_purpose: str = Field(min_length=3, max_length=1000)
 
@@ -333,9 +339,9 @@ class StatusUpdate(BaseModel):
 
     loan_status: str = Field(min_length=1, max_length=20)
     comment: str = Field(min_length=5, max_length=500)
-    reason_code: Optional[str] = Field(default=None, max_length=40)
+    reason_code: str | None = Field(default=None, max_length=40)
     # The version the user reviewed; a newer record must be reviewed again.
-    expected_updated_at: Optional[datetime] = None
+    expected_updated_at: datetime | None = None
 
 
 class ChangeReason(BaseModel):
@@ -364,6 +370,7 @@ class LoanEdit(BaseModel):
 # DATABASE-BACKED IDENTITY AND ROLE-BASED ACCESS CONTROL
 # ============================================================
 
+
 class RoleCreate(BaseModel):
     role_code: str = Field(min_length=2, max_length=30, pattern=r"^[A-Za-z][A-Za-z0-9_]*$")
     role_name: str = Field(min_length=2, max_length=80)
@@ -372,10 +379,10 @@ class RoleCreate(BaseModel):
 
 
 class RoleUpdate(BaseModel):
-    role_name: Optional[str] = Field(default=None, min_length=2, max_length=80)
-    description: Optional[str] = Field(default=None, max_length=500)
-    permissions: Optional[dict] = None
-    is_active: Optional[bool] = None
+    role_name: str | None = Field(default=None, min_length=2, max_length=80)
+    description: str | None = Field(default=None, max_length=500)
+    permissions: dict | None = None
+    is_active: bool | None = None
 
 
 # Raw strings: regex escapes use a single backslash.
@@ -393,14 +400,11 @@ class UserCreate(BaseModel):
 
 class UserUpdate(BaseModel):
     reason: str = Field(min_length=8, max_length=500)
-    username: Optional[str] = Field(
-        default=None, min_length=3, max_length=80,
-        pattern=r"^[A-Za-z0-9_.-]+$"
-    )
-    email: Optional[str] = Field(default=None, min_length=6, max_length=254, pattern=EMAIL_PATTERN)
-    role: Optional[str] = Field(default=None, pattern=ROLE_CODE_PATTERN)
-    is_active: Optional[bool] = None
-    password: Optional[str] = Field(default=None, min_length=14, max_length=256)
+    username: str | None = Field(default=None, min_length=3, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")
+    email: str | None = Field(default=None, min_length=6, max_length=254, pattern=EMAIL_PATTERN)
+    role: str | None = Field(default=None, pattern=ROLE_CODE_PATTERN)
+    is_active: bool | None = None
+    password: str | None = Field(default=None, min_length=14, max_length=256)
 
 
 class PasswordResetRequest(BaseModel):
@@ -438,17 +442,26 @@ def validate_new_password(password: str):
 
 def enforce_password_history(connection, user_id: int, new_password: str, current_hash: str):
     candidates = [current_hash]
-    candidates.extend(connection.execute(text("""
+    candidates.extend(
+        connection.execute(
+            text("""
         SELECT password_hash FROM app_password_history
         WHERE user_id=:uid ORDER BY created_at DESC LIMIT :limit
-    """), {"uid": user_id, "limit": PASSWORD_HISTORY_COUNT}).scalars().all())
+    """),
+            {"uid": user_id, "limit": PASSWORD_HISTORY_COUNT},
+        )
+        .scalars()
+        .all()
+    )
     if any(verify_password(new_password, item) for item in candidates):
         raise HTTPException(status_code=400, detail="Choose a password that has not been used in your last 5 passwords")
 
 
 def send_password_reset_email(email: str, username: str, raw_token: str):
     if not SMTP_HOST or not SMTP_FROM:
-        raise HTTPException(status_code=503, detail="Password reset email is not configured. Contact your system administrator.")
+        raise HTTPException(
+            status_code=503, detail="Password reset email is not configured. Contact your system administrator."
+        )
     message = EmailMessage()
     message["Subject"] = "Digital Loan Portal password reset"
     message["From"] = SMTP_FROM
@@ -473,9 +486,7 @@ def verify_password(password: str, encoded: str) -> bool:
         scheme, rounds, salt_hex, digest_hex = encoded.split("$", 3)
         if scheme != "pbkdf2_sha256":
             return False
-        calculated = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(rounds)
-        )
+        calculated = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(rounds))
         return hmac.compare_digest(calculated.hex(), digest_hex)
     except (ValueError, TypeError):
         return False
@@ -493,17 +504,21 @@ def deliver_password_reset_email(email: str, username: str, raw_token: str):
 
 
 def prune_password_history(connection, user_id: int):
-    connection.execute(text("""
+    connection.execute(
+        text("""
         DELETE FROM app_password_history WHERE user_id=:uid AND history_id NOT IN
           (SELECT history_id FROM app_password_history WHERE user_id=:uid
            ORDER BY created_at DESC, history_id DESC LIMIT :keep)
-    """), {"uid": user_id, "keep": PASSWORD_HISTORY_COUNT})
+    """),
+        {"uid": user_id, "keep": PASSWORD_HISTORY_COUNT},
+    )
 
 
 def ensure_identity_store():
     # Additive identity tables only; existing lending/warehouse schemas are untouched.
     with engine.begin() as connection:
-        connection.execute(text("""
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_users (
                 user_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 username VARCHAR(80) NOT NULL UNIQUE,
@@ -515,29 +530,37 @@ def ensure_identity_store():
                 last_login_at TIMESTAMPTZ,
                 must_change_password BOOLEAN NOT NULL DEFAULT FALSE
             )
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             ALTER TABLE app_users
                 ADD COLUMN IF NOT EXISTS email VARCHAR(254),
                 ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ,
                 ADD COLUMN IF NOT EXISTS failed_login_attempts INTEGER NOT NULL DEFAULT 0,
                 ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ
-        """))
+        """)
+        )
         # Older installs restricted role to the built-in codes, which blocks custom roles.
         connection.execute(text("ALTER TABLE app_users DROP CONSTRAINT IF EXISTS app_users_role_check"))
-        connection.execute(text("""
+        connection.execute(
+            text("""
             UPDATE app_users SET password_changed_at=COALESCE(updated_at, created_at, NOW())
             WHERE password_changed_at IS NULL
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_password_history (
                 history_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 user_id BIGINT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
                 password_hash TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_password_reset_tokens (
                 reset_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 user_id BIGINT NOT NULL REFERENCES app_users(user_id) ON DELETE CASCADE,
@@ -546,15 +569,29 @@ def ensure_identity_store():
                 used_at TIMESTAMPTZ,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
-        """))
-        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_password_history_user_created ON app_password_history(user_id, created_at DESC)"))
-        connection.execute(text("CREATE INDEX IF NOT EXISTS ix_password_reset_user_expires ON app_password_reset_tokens(user_id, expires_at DESC)"))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_password_history_user_created "
+                "ON app_password_history(user_id, created_at DESC)"
+            )
+        )
+        connection.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_password_reset_user_expires "
+                "ON app_password_reset_tokens(user_id, expires_at DESC)"
+            )
+        )
+        connection.execute(
+            text("""
             INSERT INTO app_password_history(user_id,password_hash)
             SELECT u.user_id,u.password_hash FROM app_users u
             WHERE NOT EXISTS (SELECT 1 FROM app_password_history h WHERE h.user_id=u.user_id)
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_roles (
                 role_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 role_code VARCHAR(30) NOT NULL UNIQUE,
@@ -568,24 +605,30 @@ def ensure_identity_store():
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 CONSTRAINT app_roles_code_format CHECK (role_code ~ '^[A-Z][A-Z0-9_]{1,29}$')
             )
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             INSERT INTO app_roles(role_code, role_name, description, is_system) VALUES
                 ('SUPERADMIN','Superadmin','Highest system authority',TRUE),
                 ('ADMIN','Administrator','Platform administration',TRUE),
                 ('LOAN_OFFICER','Loan Officer','Loan origination and servicing',TRUE),
                 ('ANALYST','Analyst','Portfolio reporting and analysis',TRUE),
-                ('DEMO','Demo','Training and demonstration access',TRUE)
+                ('DEMO','Demo','Demonstration access',TRUE)
             ON CONFLICT (role_code) DO NOTHING
-        """))
+        """)
+        )
         for code, (name, description, permissions) in loan_policy.BUSINESS_ROLES.items():
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 INSERT INTO app_roles(role_code, role_name, description, permissions, is_system)
                 VALUES (:code, :name, :description, CAST(:permissions AS jsonb), TRUE)
                 ON CONFLICT (role_code) DO NOTHING
-            """), {"code": code, "name": name, "description": description,
-                   "permissions": json.dumps(permissions)})
-        connection.execute(text("""
+            """),
+                {"code": code, "name": name, "description": description, "permissions": json.dumps(permissions)},
+            )
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_auth_audit (
                 audit_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 username VARCHAR(80) NOT NULL,
@@ -594,8 +637,10 @@ def ensure_identity_store():
                 detail JSONB NOT NULL DEFAULT '{}'::jsonb,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_privileged_approvals (
                 approval_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 action_type VARCHAR(40) NOT NULL,
@@ -616,12 +661,16 @@ def ensure_identity_store():
                 reviewed_at TIMESTAMPTZ,
                 executed_at TIMESTAMPTZ
             )
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE INDEX IF NOT EXISTS ix_privileged_approvals_status_requested
             ON app_privileged_approvals(status, requested_at DESC)
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_activity_audit (
                 activity_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 user_id BIGINT,
@@ -638,23 +687,31 @@ def ensure_identity_store():
                 user_agent TEXT,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             ALTER TABLE app_activity_audit
                 ADD COLUMN IF NOT EXISTS activity_label VARCHAR(160),
                 ADD COLUMN IF NOT EXISTS target_type VARCHAR(80),
                 ADD COLUMN IF NOT EXISTS target_id VARCHAR(100),
                 ADD COLUMN IF NOT EXISTS summary TEXT
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE INDEX IF NOT EXISTS ix_app_activity_audit_created
             ON app_activity_audit (created_at DESC)
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE INDEX IF NOT EXISTS ix_app_activity_audit_user_created
             ON app_activity_audit (user_id, created_at DESC)
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS app_loan_workflow (
                 event_id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
                 loan_id BIGINT NOT NULL,
@@ -671,26 +728,34 @@ def ensure_identity_store():
                 actor_role VARCHAR(30),
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )
-        """))
-        connection.execute(text("""
+        """)
+        )
+        connection.execute(
+            text("""
             CREATE INDEX IF NOT EXISTS ix_loan_workflow_loan ON app_loan_workflow(loan_id, event_id)
-        """))
+        """)
+        )
         activity_alerts.ensure_schema(connection)
         # Evidence of who did what is append-only.
-        connection.execute(text("""
+        connection.execute(
+            text("""
             CREATE OR REPLACE FUNCTION app_block_audit_change() RETURNS trigger AS $$
             BEGIN
                 RAISE EXCEPTION 'Audit records are append-only (%)', TG_TABLE_NAME;
             END $$ LANGUAGE plpgsql
-        """))
+        """)
+        )
         for table in ("app_loan_workflow", "app_auth_audit", "app_activity_audit"):
-            connection.execute(text(f"""
+            connection.execute(
+                text(f"""
                 CREATE OR REPLACE TRIGGER {table}_append_only
                 BEFORE UPDATE OR DELETE ON {table}
                 FOR EACH ROW EXECUTE FUNCTION app_block_audit_change()
-            """))
+            """)
+            )
         # Applications that pre-date the workflow table keep their history.
-        connection.execute(text("""
+        connection.execute(
+            text("""
             INSERT INTO app_loan_workflow(loan_id, application_number, event_type, old_status,
                 new_status, loan_amount, actor_user_id, actor_username, actor_role, created_at)
             SELECT h.loan_id, l.application_number,
@@ -702,24 +767,32 @@ def ensure_identity_store():
             WHERE NOT EXISTS (SELECT 1 FROM app_loan_workflow w
                               WHERE w.loan_id = h.loan_id AND w.created_at >= l.created_at)
             ORDER BY h.status_event_id
-        """))
+        """)
+        )
         existing = connection.execute(
-            text("SELECT user_id FROM app_users WHERE username=:username"),
-            {"username": BOOTSTRAP_USERNAME}
+            text("SELECT user_id FROM app_users WHERE username=:username"), {"username": BOOTSTRAP_USERNAME}
         ).fetchone()
         if not existing:
             bootstrap_hash = hash_password(BOOTSTRAP_PASSWORD)
-            bootstrap_id = connection.execute(text("""
+            bootstrap_id = connection.execute(
+                text("""
                 INSERT INTO app_users(username,password_hash,role,is_active,password_changed_at)
                 VALUES (:username,:password_hash,'SUPERADMIN',TRUE,NOW())
                 RETURNING user_id
-            """), {"username": BOOTSTRAP_USERNAME, "password_hash": bootstrap_hash}).scalar_one()
-            connection.execute(text("INSERT INTO app_password_history(user_id,password_hash) VALUES (:uid,:hash)"),
-                               {"uid": bootstrap_id, "hash": bootstrap_hash})
-            connection.execute(text("""
+            """),
+                {"username": BOOTSTRAP_USERNAME, "password_hash": bootstrap_hash},
+            ).scalar_one()
+            connection.execute(
+                text("INSERT INTO app_password_history(user_id,password_hash) VALUES (:uid,:hash)"),
+                {"uid": bootstrap_id, "hash": bootstrap_hash},
+            )
+            connection.execute(
+                text("""
                 INSERT INTO app_auth_audit(username,event_type,actor,detail)
                 VALUES (:username,'BOOTSTRAP_CREATED',:username,'{"source":"environment"}'::jsonb)
-            """), {"username": BOOTSTRAP_USERNAME})
+            """),
+                {"username": BOOTSTRAP_USERNAME},
+            )
 
 
 # True once customers.phone_digest exists (added by security/postgres.ps1). Until
@@ -731,33 +804,61 @@ def prepare_customer_encryption():
     """Encrypt customer rows and stored change requests that are still plain text."""
     global customer_encryption
     with engine.begin() as connection:
-        if not connection.execute(text("""
+        if not connection.execute(
+            text("""
             SELECT 1 FROM information_schema.columns
             WHERE table_schema = 'public' AND table_name = 'customers' AND column_name = 'phone_digest'
-        """)).first():
+        """)
+        ).first():
             logger.warning("Customer data is stored unencrypted: run security/postgres.ps1")
             return
-        rows = connection.execute(text("""
+        rows = (
+            connection.execute(
+                text("""
             SELECT customer_id, customer_name, phone FROM customers
             WHERE phone NOT LIKE 'enc:v1:%' OR customer_name NOT LIKE 'enc:v1:%' OR phone_digest IS NULL
             FOR UPDATE
-        """)).mappings().all()
+        """)
+            )
+            .mappings()
+            .all()
+        )
         for row in rows:
             phone = pii.decrypt(row["phone"], "phone")
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 UPDATE customers SET customer_name = :name, phone = :phone, phone_digest = :digest
                 WHERE customer_id = :id
-            """), {"id": row["customer_id"], "name": pii.encrypt(pii.decrypt(row["customer_name"], "customer_name"), "customer_name"),
-                  "phone": pii.encrypt(phone, "phone"), "digest": pii.phone_digest(phone)})
-        requests = connection.execute(text("""
+            """),
+                {
+                    "id": row["customer_id"],
+                    "name": pii.encrypt(pii.decrypt(row["customer_name"], "customer_name"), "customer_name"),
+                    "phone": pii.encrypt(phone, "phone"),
+                    "digest": pii.phone_digest(phone),
+                },
+            )
+        requests = (
+            connection.execute(
+                text("""
             SELECT approval_id, proposed_change FROM app_privileged_approvals
             WHERE action_type = 'LOAN_EDIT'
-              AND (proposed_change->>'phone' NOT LIKE 'enc:v1:%' OR proposed_change->>'customer_name' NOT LIKE 'enc:v1:%')
-        """)).mappings().all()
+              AND (proposed_change->>'phone' NOT LIKE 'enc:v1:%'
+                   OR proposed_change->>'customer_name' NOT LIKE 'enc:v1:%')
+        """)
+            )
+            .mappings()
+            .all()
+        )
         for item in requests:
-            change = item["proposed_change"] if isinstance(item["proposed_change"], dict) else json.loads(item["proposed_change"])
-            connection.execute(text("UPDATE app_privileged_approvals SET proposed_change = CAST(:c AS jsonb) WHERE approval_id = :id"),
-                               {"id": item["approval_id"], "c": json.dumps(pii.seal(change), default=str)})
+            change = (
+                item["proposed_change"]
+                if isinstance(item["proposed_change"], dict)
+                else json.loads(item["proposed_change"])
+            )
+            connection.execute(
+                text("UPDATE app_privileged_approvals SET proposed_change = CAST(:c AS jsonb) WHERE approval_id = :id"),
+                {"id": item["approval_id"], "c": json.dumps(pii.seal(change), default=str)},
+            )
         if rows or requests:
             logger.info("Encrypted %s customers and %s change requests", len(rows), len(requests))
     customer_encryption = True
@@ -771,23 +872,32 @@ def initialize_identity_store():
 
 def current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
     if credentials is None:
-        raise HTTPException(status_code=401, detail="Authentication required",
-                            headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(status_code=401, detail="Authentication required", headers={"WWW-Authenticate": "Bearer"})
     try:
         claims = jwt.decode(credentials.credentials, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
         uid = int(claims.get("sub"))
         issued_at = int(claims.get("iat"))
         with engine.connect() as connection:
-            row = connection.execute(text("""
+            row = (
+                connection.execute(
+                    text("""
                 SELECT user_id, username, role, is_active, must_change_password, password_changed_at
                 FROM app_users WHERE user_id=:uid
-            """), {"uid": uid}).mappings().first()
+            """),
+                    {"uid": uid},
+                )
+                .mappings()
+                .first()
+            )
         if not row or not row["is_active"]:
             raise HTTPException(status_code=401, detail="Account unavailable")
         # A password change or reset invalidates every token issued before it.
         if row["password_changed_at"] and issued_at < int(row["password_changed_at"].timestamp()):
-            raise HTTPException(status_code=401, detail="Session ended because the password was changed",
-                                headers={"WWW-Authenticate": "Bearer"})
+            raise HTTPException(
+                status_code=401,
+                detail="Session ended because the password was changed",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         permissions = {}
         if row["role"] not in VALID_ROLES:
             permissions = role_permissions(row["role"])
@@ -801,21 +911,28 @@ def current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_sche
             "permissions": permissions,
             "auth_time": int(claims.get("auth_time") or issued_at),
             "must_change_password": bool(
-                row["must_change_password"] or not row["password_changed_at"] or
-                row["password_changed_at"] <= datetime.now(timezone.utc) - timedelta(days=PASSWORD_MAX_AGE_DAYS)
-            )
+                row["must_change_password"]
+                or not row["password_changed_at"]
+                or row["password_changed_at"] <= datetime.now(UTC) - timedelta(days=PASSWORD_MAX_AGE_DAYS)
+            ),
         }
     except (JWTError, TypeError, ValueError):
-        raise HTTPException(status_code=401, detail="Invalid or expired access token",
-                            headers={"WWW-Authenticate": "Bearer"})
+        raise HTTPException(
+            status_code=401, detail="Invalid or expired access token", headers={"WWW-Authenticate": "Bearer"}
+        ) from None
 
 
-def create_access_token(user_id: int, auth_time: Optional[int] = None) -> str:
-    now = datetime.now(timezone.utc)
+def create_access_token(user_id: int, auth_time: int | None = None) -> str:
+    now = datetime.now(UTC)
     return jwt.encode(
-        {"sub": str(user_id), "iat": now, "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES),
-         "auth_time": auth_time or int(now.timestamp())},
-        JWT_SECRET_KEY, algorithm=JWT_ALGORITHM
+        {
+            "sub": str(user_id),
+            "iat": now,
+            "exp": now + timedelta(minutes=ACCESS_TOKEN_MINUTES),
+            "auth_time": auth_time or int(now.timestamp()),
+        },
+        JWT_SECRET_KEY,
+        algorithm=JWT_ALGORITHM,
     )
 
 
@@ -824,9 +941,9 @@ def role_permissions(role: str):
     if role in SYSTEM_ROLES:
         return {}
     with engine.connect() as connection:
-        row = connection.execute(text(
-            "SELECT permissions FROM app_roles WHERE role_code=:role AND is_active=TRUE"
-        ), {"role": role}).first()
+        row = connection.execute(
+            text("SELECT permissions FROM app_roles WHERE role_code=:role AND is_active=TRUE"), {"role": role}
+        ).first()
     return (row[0] or {}) if row else None
 
 
@@ -847,9 +964,9 @@ def ensure_assignable_role(connection, role: str, actor):
         raise HTTPException(status_code=403, detail="Only Superadmin can assign the SUPERADMIN role")
     if role in SYSTEM_ROLES:
         return
-    if not connection.execute(text(
-        "SELECT 1 FROM app_roles WHERE role_code=:role AND is_active=TRUE"
-    ), {"role": role}).first():
+    if not connection.execute(
+        text("SELECT 1 FROM app_roles WHERE role_code=:role AND is_active=TRUE"), {"role": role}
+    ).first():
         raise HTTPException(status_code=400, detail="Selected role does not exist or is inactive")
 
 
@@ -859,39 +976,55 @@ def require_roles(*roles, permission=None):
     Endpoints without a `permission` (administration, ETL) are never reachable
     by custom roles.
     """
+
     def checker(user=Depends(current_user)):
         if user.get("must_change_password"):
             raise HTTPException(status_code=403, detail="Password change required before accessing the portal")
-        if (user["role"] != "SUPERADMIN" and user["role"] not in roles
-                and not has_permission(user, permission)):
+        if user["role"] != "SUPERADMIN" and user["role"] not in roles and not has_permission(user, permission):
             raise HTTPException(status_code=403, detail="Insufficient permissions")
         return user
+
     return checker
 
 
 @app.get("/api/admin/roles")
 def list_roles(actor=Depends(require_roles("ADMIN"))):
     with engine.connect() as connection:
-        rows = connection.execute(text("""
+        rows = (
+            connection.execute(
+                text("""
             SELECT role_id, role_code, role_name, description, permissions,
                    is_system, is_active, created_by, created_at, updated_at
             FROM app_roles ORDER BY is_system DESC, role_name
-        """)).mappings().all()
+        """)
+            )
+            .mappings()
+            .all()
+        )
     catalogue = {row["role_code"]: dict(row) for row in rows}
     builtins = [
         ("SUPERADMIN", "Superadmin", "Highest system authority"),
         ("ADMIN", "Administrator", "Platform administration"),
         ("LOAN_OFFICER", "Loan Officer", "Loan origination and servicing"),
         ("ANALYST", "Analyst", "Portfolio reporting and analysis"),
-        ("DEMO", "Demo", "Training and demonstration access")
+        ("DEMO", "Demo", "Demonstration access"),
     ]
     for code, name, description in builtins:
-        catalogue.setdefault(code, {
-            "role_id": None, "role_code": code, "role_name": name,
-            "description": description, "permissions": {},
-            "is_system": True, "is_active": True, "created_by": None,
-            "created_at": None, "updated_at": None
-        })
+        catalogue.setdefault(
+            code,
+            {
+                "role_id": None,
+                "role_code": code,
+                "role_name": name,
+                "description": description,
+                "permissions": {},
+                "is_system": True,
+                "is_active": True,
+                "created_by": None,
+                "created_at": None,
+                "updated_at": None,
+            },
+        )
     return list(catalogue.values())
 
 
@@ -902,35 +1035,49 @@ def create_custom_role(payload: RoleCreate, actor=Depends(require_roles("SUPERAD
         raise HTTPException(status_code=409, detail="System role codes are reserved")
     with engine.begin() as connection:
         try:
-            row = connection.execute(text("""
+            row = (
+                connection.execute(
+                    text("""
                 INSERT INTO app_roles(role_code, role_name, description, permissions,
                                       is_system, created_by)
                 VALUES (:code, :name, :description, CAST(:permissions AS jsonb),
                         FALSE, :actor)
                 RETURNING role_id, role_code, role_name, description, permissions,
                           is_system, is_active, created_by, created_at, updated_at
-            """), {
-                "code": code, "name": payload.role_name.strip(),
-                "description": payload.description.strip(),
-                "permissions": json.dumps(payload.permissions),
-                "actor": actor["username"]
-            }).mappings().one()
+            """),
+                    {
+                        "code": code,
+                        "name": payload.role_name.strip(),
+                        "description": payload.description.strip(),
+                        "permissions": json.dumps(payload.permissions),
+                        "actor": actor["username"],
+                    },
+                )
+                .mappings()
+                .one()
+            )
         except IntegrityError:
-            raise HTTPException(status_code=409, detail="Role code already exists")
+            raise HTTPException(status_code=409, detail="Role code already exists") from None
     return dict(row)
 
 
 @app.patch("/api/admin/roles/{role_id}")
-def update_custom_role(role_id: int, payload: RoleUpdate,
-                       actor=Depends(require_roles("SUPERADMIN"))):
+def update_custom_role(role_id: int, payload: RoleUpdate, actor=Depends(require_roles("SUPERADMIN"))):
     changes = payload.model_dump(exclude_unset=True, exclude_none=True)
     if not changes:
         raise HTTPException(status_code=400, detail="No role changes supplied")
     with engine.begin() as connection:
-        role = connection.execute(text("""
+        role = (
+            connection.execute(
+                text("""
             SELECT role_code, is_system FROM app_roles
             WHERE role_id=:id FOR UPDATE
-        """), {"id": role_id}).mappings().first()
+        """),
+                {"id": role_id},
+            )
+            .mappings()
+            .first()
+        )
         if not role:
             raise HTTPException(status_code=404, detail="Custom role not found")
         if role["is_system"] or role["role_code"] in SYSTEM_ROLES:
@@ -944,33 +1091,47 @@ def update_custom_role(role_id: int, payload: RoleUpdate,
                 assignments.append(f"{key}=:{key}")
                 params[key] = value.strip() if isinstance(value, str) else value
         assignments.append("updated_at=NOW()")
-        row = connection.execute(text(
-            "UPDATE app_roles SET " + ", ".join(assignments) +
-            " WHERE role_id=:id RETURNING role_id, role_code, role_name, description, permissions, is_system, is_active, updated_at"
-        ), params).mappings().one()
+        row = (
+            connection.execute(
+                text(
+                    "UPDATE app_roles SET "
+                    + ", ".join(assignments)
+                    + " WHERE role_id=:id RETURNING role_id, role_code, role_name, description, permissions,"
+                    + " is_system, is_active, updated_at"
+                ),
+                params,
+            )
+            .mappings()
+            .one()
+        )
     return dict(row)
 
 
 @app.delete("/api/admin/roles/{role_id}")
 def delete_custom_role(role_id: int, actor=Depends(require_roles("SUPERADMIN"))):
     with engine.begin() as connection:
-        role = connection.execute(text("""
+        role = (
+            connection.execute(
+                text("""
             SELECT role_code, is_system FROM app_roles
             WHERE role_id=:id FOR UPDATE
-        """), {"id": role_id}).mappings().first()
+        """),
+                {"id": role_id},
+            )
+            .mappings()
+            .first()
+        )
         if not role:
             raise HTTPException(status_code=404, detail="Custom role not found")
         if role["is_system"] or role["role_code"] in SYSTEM_ROLES:
             raise HTTPException(status_code=403, detail="System roles cannot be deleted")
-        assigned = connection.execute(text(
-            "SELECT count(*) FROM app_users WHERE role=:code"
-        ), {"code": role["role_code"]}).scalar_one()
+        assigned = connection.execute(
+            text("SELECT count(*) FROM app_users WHERE role=:code"), {"code": role["role_code"]}
+        ).scalar_one()
         if assigned:
             raise HTTPException(status_code=409, detail="This role is assigned to users; reassign them before deletion")
         connection.execute(text("DELETE FROM app_roles WHERE role_id=:id"), {"id": role_id})
     return {"message": "Custom role deleted", "role_code": role["role_code"]}
-
-
 
 
 @app.post("/api/auth/login")
@@ -979,19 +1140,29 @@ def login(payload: LoginRequest):
     locked = False
     valid = False
     row = None
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     with engine.begin() as connection:
-        row = connection.execute(text("""
+        row = (
+            connection.execute(
+                text("""
             SELECT user_id, username, password_hash, role, is_active, must_change_password,
                    password_changed_at, failed_login_attempts, locked_until, last_login_at
             FROM app_users WHERE username=:username FOR UPDATE
-        """), {"username": username}).mappings().first()
+        """),
+                {"username": username},
+            )
+            .mappings()
+            .first()
+        )
         if row and row["locked_until"] and row["locked_until"] > now:
             locked = True
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 INSERT INTO app_auth_audit(username,event_type,detail)
                 VALUES (:username,'LOGIN_BLOCKED','{"reason":"account_locked"}'::jsonb)
-            """), {"username": username})
+            """),
+                {"username": username},
+            )
         else:
             # Verify against a dummy hash for unknown users so timing does not reveal them.
             password_ok = verify_password(payload.password, row["password_hash"] if row else DUMMY_PASSWORD_HASH)
@@ -1002,42 +1173,71 @@ def login(payload: LoginRequest):
                     previous = 0 if row["locked_until"] else int(row["failed_login_attempts"] or 0)
                     attempts = previous + 1
                     locked = attempts >= LOGIN_MAX_ATTEMPTS
-                    connection.execute(text("""
+                    connection.execute(
+                        text("""
                         UPDATE app_users SET failed_login_attempts=:attempts, locked_until=:locked
                         WHERE user_id=:uid
-                    """), {"attempts": attempts,
-                          "locked": now + timedelta(minutes=LOGIN_LOCK_MINUTES) if locked else None,
-                          "uid": row["user_id"]})
-                connection.execute(text("""
+                    """),
+                        {
+                            "attempts": attempts,
+                            "locked": now + timedelta(minutes=LOGIN_LOCK_MINUTES) if locked else None,
+                            "uid": row["user_id"],
+                        },
+                    )
+                connection.execute(
+                    text("""
                     INSERT INTO app_auth_audit(username,event_type,detail)
                     VALUES (:username,'LOGIN_FAILED','{"reason":"invalid_credentials"}'::jsonb)
-                """), {"username": username[:80] or "unknown"})
+                """),
+                    {"username": username[:80] or "unknown"},
+                )
             else:
-                connection.execute(text("""
+                connection.execute(
+                    text("""
                     UPDATE app_users SET last_login_at=NOW(), failed_login_attempts=0,
                         locked_until=NULL WHERE user_id=:uid
-                """), {"uid": row["user_id"]})
-                connection.execute(text("""
+                """),
+                    {"uid": row["user_id"]},
+                )
+                connection.execute(
+                    text("""
                     INSERT INTO app_auth_audit(username,event_type,actor)
                     VALUES (:username,'LOGIN_SUCCESS',:username)
-                """), {"username": username})
+                """),
+                    {"username": username},
+                )
     if locked:
-        raise HTTPException(status_code=423, detail="Account locked after 3 invalid attempts. Try again after 60 minutes, or ask a Superadmin to unlock it.")
+        raise HTTPException(
+            status_code=423,
+            detail="Account locked after 3 invalid attempts. "
+            "Try again after 60 minutes, or ask a Superadmin to unlock it.",
+        )
     if not valid:
         raise HTTPException(status_code=401, detail="Invalid username or password")
-    expired = not row["password_changed_at"] or row["password_changed_at"] <= now - timedelta(days=PASSWORD_MAX_AGE_DAYS)
+    expired = not row["password_changed_at"] or row["password_changed_at"] <= now - timedelta(
+        days=PASSWORD_MAX_AGE_DAYS
+    )
     if expired:
         with engine.begin() as connection:
-            connection.execute(text("UPDATE app_users SET must_change_password=TRUE WHERE user_id=:uid"), {"uid": row["user_id"]})
+            connection.execute(
+                text("UPDATE app_users SET must_change_password=TRUE WHERE user_id=:uid"), {"uid": row["user_id"]}
+            )
     token = create_access_token(row["user_id"])
-    return {"access_token": token, "token_type": "bearer",
-            "expires_in": ACCESS_TOKEN_MINUTES * 60,
-            "user": {"user_id": row["user_id"], "username": row["username"], "role": row["role"],
-                     "permissions": role_permissions(row["role"]) or {},
-                     "is_superadmin": row["role"] == "SUPERADMIN",
-                     "must_change_password": bool(row["must_change_password"] or expired),
-                     "password_expired": bool(expired),
-                     "last_login_at": row["last_login_at"]}}
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_MINUTES * 60,
+        "user": {
+            "user_id": row["user_id"],
+            "username": row["username"],
+            "role": row["role"],
+            "permissions": role_permissions(row["role"]) or {},
+            "is_superadmin": row["role"] == "SUPERADMIN",
+            "must_change_password": bool(row["must_change_password"] or expired),
+            "password_expired": bool(expired),
+            "last_login_at": row["last_login_at"],
+        },
+    }
 
 
 @app.post("/api/auth/password-reset/request")
@@ -1046,29 +1246,51 @@ def request_password_reset(payload: PasswordResetRequest, background: Background
     raw_token = secrets.token_urlsafe(40)
     token_hash = hashlib.sha256(raw_token.encode()).hexdigest()
     with engine.begin() as connection:
-        row = connection.execute(text("""
+        row = (
+            connection.execute(
+                text("""
             SELECT user_id, username, email, is_active FROM app_users
             WHERE username=:username
-        """), {"username": username}).mappings().first()
+        """),
+                {"username": username},
+            )
+            .mappings()
+            .first()
+        )
         # Always return the same response to avoid account enumeration.
         if row and row["is_active"] and row["email"]:
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 UPDATE app_password_reset_tokens SET used_at=NOW()
                 WHERE user_id=:uid AND used_at IS NULL
-            """), {"uid": row["user_id"]})
-            connection.execute(text("""
+            """),
+                {"uid": row["user_id"]},
+            )
+            connection.execute(
+                text("""
                 INSERT INTO app_password_reset_tokens(user_id,token_hash,expires_at)
                 VALUES (:uid,:hash,:expires)
-            """), {"uid": row["user_id"], "hash": token_hash,
-                   "expires": datetime.now(timezone.utc) + timedelta(minutes=RESET_TOKEN_MINUTES)})
-            connection.execute(text("""
+            """),
+                {
+                    "uid": row["user_id"],
+                    "hash": token_hash,
+                    "expires": datetime.now(UTC) + timedelta(minutes=RESET_TOKEN_MINUTES),
+                },
+            )
+            connection.execute(
+                text("""
                 INSERT INTO app_auth_audit(username,event_type,detail)
                 VALUES (:username,'PASSWORD_RESET_REQUESTED','{"channel":"email"}'::jsonb)
-            """), {"username": username})
+            """),
+                {"username": username},
+            )
     if row and row["is_active"] and row["email"]:
         # Sent after the response so delivery time does not reveal valid accounts.
         background.add_task(deliver_password_reset_email, row["email"], row["username"], raw_token)
-    return {"message": "If the account is active and has a registered email address, password reset instructions will be sent."}
+    return {
+        "message": "If the account is active and has a registered email address, "
+        "password reset instructions will be sent."
+    }
 
 
 @app.post("/api/auth/password-reset/complete")
@@ -1076,33 +1298,50 @@ def complete_password_reset(payload: PasswordResetComplete):
     validate_new_password(payload.new_password)
     token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
     with engine.begin() as connection:
-        token_row = connection.execute(text("""
+        token_row = (
+            connection.execute(
+                text("""
             SELECT t.reset_id,t.user_id,u.username,u.password_hash
             FROM app_password_reset_tokens t
             JOIN app_users u ON u.user_id=t.user_id
             WHERE t.token_hash=:hash AND t.used_at IS NULL AND t.expires_at>NOW()
               AND u.is_active=TRUE FOR UPDATE OF t,u
-        """), {"hash": token_hash}).mappings().first()
+        """),
+                {"hash": token_hash},
+            )
+            .mappings()
+            .first()
+        )
         if not token_row:
             raise HTTPException(status_code=400, detail="This reset link is invalid or has expired. Request a new one.")
         enforce_password_history(connection, token_row["user_id"], payload.new_password, token_row["password_hash"])
         new_hash = hash_password(payload.new_password)
-        connection.execute(text("""
+        connection.execute(
+            text("""
             INSERT INTO app_password_history(user_id,password_hash)
             VALUES (:uid,:hash)
-        """), {"uid": token_row["user_id"], "hash": token_row["password_hash"]})
+        """),
+            {"uid": token_row["user_id"], "hash": token_row["password_hash"]},
+        )
         prune_password_history(connection, token_row["user_id"])
-        connection.execute(text("""
+        connection.execute(
+            text("""
             UPDATE app_users SET password_hash=:hash,password_changed_at=NOW(),
                 must_change_password=FALSE,failed_login_attempts=0,locked_until=NULL,updated_at=NOW()
             WHERE user_id=:uid
-        """), {"hash": new_hash, "uid": token_row["user_id"]})
-        connection.execute(text("UPDATE app_password_reset_tokens SET used_at=NOW() WHERE reset_id=:id"),
-                           {"id": token_row["reset_id"]})
-        connection.execute(text("""
+        """),
+            {"hash": new_hash, "uid": token_row["user_id"]},
+        )
+        connection.execute(
+            text("UPDATE app_password_reset_tokens SET used_at=NOW() WHERE reset_id=:id"), {"id": token_row["reset_id"]}
+        )
+        connection.execute(
+            text("""
             INSERT INTO app_auth_audit(username,event_type,actor,detail)
             VALUES (:username,'PASSWORD_RESET_COMPLETED',:username,'{"channel":"email"}'::jsonb)
-        """), {"username": token_row["username"]})
+        """),
+            {"username": token_row["username"]},
+        )
     return {"message": "Password reset successfully. You can now sign in."}
 
 
@@ -1118,35 +1357,51 @@ def change_password(payload: PasswordChange, user=Depends(current_user)):
         raise HTTPException(status_code=400, detail="New password must be different from the current password")
 
     with engine.begin() as connection:
-        target = connection.execute(text("""
+        target = (
+            connection.execute(
+                text("""
             SELECT password_hash, must_change_password
             FROM app_users WHERE user_id=:uid FOR UPDATE
-        """), {"uid": user["user_id"]}).mappings().first()
+        """),
+                {"uid": user["user_id"]},
+            )
+            .mappings()
+            .first()
+        )
 
         if not target or not verify_password(payload.current_password, target["password_hash"]):
             raise HTTPException(status_code=400, detail="Current password is incorrect")
 
         enforce_password_history(connection, user["user_id"], payload.new_password, target["password_hash"])
-        connection.execute(text("""
+        connection.execute(
+            text("""
             INSERT INTO app_password_history(user_id,password_hash)
             VALUES (:uid,:hash)
-        """), {"uid": user["user_id"], "hash": target["password_hash"]})
+        """),
+            {"uid": user["user_id"], "hash": target["password_hash"]},
+        )
         prune_password_history(connection, user["user_id"])
-        connection.execute(text("""
+        connection.execute(
+            text("""
             UPDATE app_users
             SET password_hash=:password_hash,password_changed_at=NOW(),
                 must_change_password=FALSE,updated_at=NOW()
             WHERE user_id=:uid
-        """), {"password_hash": hash_password(payload.new_password), "uid": user["user_id"]})
+        """),
+            {"password_hash": hash_password(payload.new_password), "uid": user["user_id"]},
+        )
 
-        connection.execute(text("""
+        connection.execute(
+            text("""
             INSERT INTO app_auth_audit(username,event_type,actor,detail)
             VALUES (:username,'PASSWORD_CHANGED',:actor,CAST(:detail AS jsonb))
-        """), {
-            "username": user["username"],
-            "actor": user["username"],
-            "detail": json.dumps({"first_login": bool(target["must_change_password"])})
-        })
+        """),
+            {
+                "username": user["username"],
+                "actor": user["username"],
+                "detail": json.dumps({"first_login": bool(target["must_change_password"])}),
+            },
+        )
 
     return {
         "message": "Password changed successfully",
@@ -1158,40 +1413,52 @@ def change_password(payload: PasswordChange, user=Depends(current_user)):
             "user_id": user["user_id"],
             "username": user["username"],
             "role": user["role"],
-            "must_change_password": False
-        }
+            "must_change_password": False,
+        },
     }
 
 
 @app.post("/api/auth/refresh")
 def refresh_session(user=Depends(current_user)):
     """Extend an active session up to the absolute limit."""
-    age = datetime.now(timezone.utc).timestamp() - user["auth_time"]
+    age = datetime.now(UTC).timestamp() - user["auth_time"]
     if age > SESSION_MAX_HOURS * 3600:
         raise HTTPException(status_code=401, detail="Maximum session length reached. Sign in again.")
-    return {"access_token": create_access_token(user["user_id"], user["auth_time"]),
-            "token_type": "bearer", "expires_in": ACCESS_TOKEN_MINUTES * 60}
+    return {
+        "access_token": create_access_token(user["user_id"], user["auth_time"]),
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_MINUTES * 60,
+    }
 
 
 @app.post("/api/auth/logout")
 def logout(user=Depends(current_user)):
     # Stateless access token expires naturally; client must discard it.
     with engine.begin() as connection:
-        connection.execute(text("""
+        connection.execute(
+            text("""
             INSERT INTO app_auth_audit(username,event_type,actor)
             VALUES (:username,'LOGOUT',:username)
-        """), {"username": user["username"]})
+        """),
+            {"username": user["username"]},
+        )
     return {"message": "Signed out. Discard the access token in the client."}
 
 
 @app.get("/api/admin/users")
 def list_users(user=Depends(require_roles("ADMIN"))):
     with engine.connect() as connection:
-        rows = connection.execute(text("""
+        rows = (
+            connection.execute(
+                text("""
             SELECT user_id, username, email, role, is_active, must_change_password,
                    locked_until, created_at, updated_at, last_login_at
             FROM app_users ORDER BY user_id
-        """)).mappings().all()
+        """)
+            )
+            .mappings()
+            .all()
+        )
     return [dict(row) for row in rows]
 
 
@@ -1203,51 +1470,79 @@ def create_user(payload: UserCreate, actor=Depends(require_roles("ADMIN"))):
         with engine.begin() as connection:
             ensure_assignable_role(connection, payload.role, actor)
             initial_hash = hash_password(payload.password)
-            result = connection.execute(text("""
+            result = (
+                connection.execute(
+                    text("""
                 INSERT INTO app_users(username,email,password_hash,role,must_change_password,password_changed_at)
                 VALUES (:username,:email,:password_hash,:role,TRUE,NOW())
                 RETURNING user_id,username,email,role,is_active,must_change_password,created_at
-            """), {"username": username, "email": payload.email.strip().lower(),
-                  "password_hash": initial_hash, "role": payload.role}).mappings().one()
-            connection.execute(text("""
+            """),
+                    {
+                        "username": username,
+                        "email": payload.email.strip().lower(),
+                        "password_hash": initial_hash,
+                        "role": payload.role,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+            connection.execute(
+                text("""
                 INSERT INTO app_password_history(user_id,password_hash)
                 VALUES (:uid,:hash)
-            """), {"uid": result["user_id"], "hash": initial_hash})
-            connection.execute(text("""
+            """),
+                {"uid": result["user_id"], "hash": initial_hash},
+            )
+            connection.execute(
+                text("""
                 INSERT INTO app_auth_audit(username,event_type,actor,detail)
                 VALUES (:username,'USER_CREATED',:actor,CAST(:detail AS jsonb))
-            """), {"username": username, "actor": actor["username"],
-                  "detail": json.dumps({"role": payload.role})})
+            """),
+                {"username": username, "actor": actor["username"], "detail": json.dumps({"role": payload.role})},
+            )
         return dict(result)
     except HTTPException:
         raise
     except IntegrityError:
-        raise HTTPException(status_code=409, detail="Username already exists")
+        raise HTTPException(status_code=409, detail="Username already exists") from None
     except Exception:
         logger.exception("User creation failed")
-        raise HTTPException(status_code=500, detail="Unable to create user")
+        raise HTTPException(status_code=500, detail="Unable to create user") from None
 
 
 def _apply_update_user(user_id: int, payload: UserUpdate, actor):
-    if all(value is None for value in (payload.username, payload.email, payload.role,
-                                       payload.is_active, payload.password)):
+    if all(
+        value is None for value in (payload.username, payload.email, payload.role, payload.is_active, payload.password)
+    ):
         raise HTTPException(status_code=400, detail="At least one field must be supplied")
     with engine.begin() as connection:
-        target = connection.execute(text("""
+        target = (
+            connection.execute(
+                text("""
             SELECT user_id, username, role, is_active, password_hash FROM app_users WHERE user_id=:uid FOR UPDATE
-        """), {"uid": user_id}).mappings().first()
+        """),
+                {"uid": user_id},
+            )
+            .mappings()
+            .first()
+        )
         if not target:
             raise HTTPException(status_code=404, detail="User not found")
         if target["role"] == "SUPERADMIN":
-            raise HTTPException(status_code=403, detail="Superadmin accounts cannot be edited through standard user management")
+            raise HTTPException(
+                status_code=403, detail="Superadmin accounts cannot be edited through standard user management"
+            )
         if payload.role is not None:
             ensure_assignable_role(connection, payload.role, actor)
         new_role = payload.role or target["role"]
         new_active = target["is_active"] if payload.is_active is None else payload.is_active
         if target["role"] == "ADMIN" and target["is_active"] and (new_role != "ADMIN" or not new_active):
-            admins = connection.execute(text("""
+            admins = connection.execute(
+                text("""
                 SELECT count(*) FROM app_users WHERE role='ADMIN' AND is_active=TRUE
-            """)).scalar_one()
+            """)
+            ).scalar_one()
             if admins <= 1:
                 raise HTTPException(status_code=400, detail="Cannot deactivate or demote the last active administrator")
         # Sign-in lowercases the username, so it must be stored in lowercase.
@@ -1255,10 +1550,13 @@ def _apply_update_user(user_id: int, payload: UserUpdate, actor):
         if payload.username is not None and len(new_username) < 3:
             raise HTTPException(status_code=400, detail="Username must contain at least 3 characters")
         if payload.username is not None and new_username.lower() != target["username"].lower():
-            duplicate = connection.execute(text("""
+            duplicate = connection.execute(
+                text("""
                 SELECT 1 FROM app_users
                 WHERE lower(username) = lower(:username) AND user_id <> :uid
-            """), {"username": new_username, "uid": user_id}).first()
+            """),
+                {"username": new_username, "uid": user_id},
+            ).first()
             if duplicate:
                 raise HTTPException(status_code=409, detail="That username is already in use")
 
@@ -1267,39 +1565,62 @@ def _apply_update_user(user_id: int, payload: UserUpdate, actor):
         password_hash = hash_password(payload.password) if payload.password else None
         if password_hash:
             enforce_password_history(connection, user_id, payload.password, target["password_hash"])
-            connection.execute(text("INSERT INTO app_password_history(user_id,password_hash) VALUES (:uid,:hash)"),
-                               {"uid": user_id, "hash": target["password_hash"]})
-        connection.execute(text("""
+            connection.execute(
+                text("INSERT INTO app_password_history(user_id,password_hash) VALUES (:uid,:hash)"),
+                {"uid": user_id, "hash": target["password_hash"]},
+            )
+        connection.execute(
+            text("""
             UPDATE app_users SET username=:username,
                 email=COALESCE(CAST(:email AS TEXT),email),
                 role=:role,is_active=:active,
                 password_hash=COALESCE(CAST(:password_hash AS TEXT),password_hash),
-                must_change_password=CASE WHEN CAST(:password_hash AS TEXT) IS NOT NULL THEN TRUE ELSE must_change_password END,
-                password_changed_at=CASE WHEN CAST(:password_hash AS TEXT) IS NOT NULL THEN NOW() ELSE password_changed_at END,
-                failed_login_attempts=CASE WHEN CAST(:password_hash AS TEXT) IS NOT NULL THEN 0 ELSE failed_login_attempts END,
+                must_change_password=CASE WHEN CAST(:password_hash AS TEXT) IS NOT NULL
+                    THEN TRUE ELSE must_change_password END,
+                password_changed_at=CASE WHEN CAST(:password_hash AS TEXT) IS NOT NULL
+                    THEN NOW() ELSE password_changed_at END,
+                failed_login_attempts=CASE WHEN CAST(:password_hash AS TEXT) IS NOT NULL
+                    THEN 0 ELSE failed_login_attempts END,
                 locked_until=CASE WHEN CAST(:password_hash AS TEXT) IS NOT NULL THEN NULL ELSE locked_until END,
                 updated_at=NOW()
             WHERE user_id=:uid
-        """), {"username": new_username, "role": new_role, "active": new_active,
-              "email": payload.email.strip().lower() if payload.email else None,
-              "password_hash": password_hash, "uid": user_id})
-        connection.execute(text("""
+        """),
+            {
+                "username": new_username,
+                "role": new_role,
+                "active": new_active,
+                "email": payload.email.strip().lower() if payload.email else None,
+                "password_hash": password_hash,
+                "uid": user_id,
+            },
+        )
+        connection.execute(
+            text("""
             INSERT INTO app_auth_audit(username,event_type,actor,detail)
             VALUES (:username,'USER_UPDATED',:actor,CAST(:detail AS jsonb))
-        """), {"username": new_username, "actor": actor["username"],
-              "detail": json.dumps({"previous_username": target["username"],
-                                    "username": new_username, "role": new_role,
-                                    "is_active": new_active,
-                                    "email_changed": bool(payload.email),
-                                    "password_changed": bool(payload.password)})})
+        """),
+            {
+                "username": new_username,
+                "actor": actor["username"],
+                "detail": json.dumps(
+                    {
+                        "previous_username": target["username"],
+                        "username": new_username,
+                        "role": new_role,
+                        "is_active": new_active,
+                        "email_changed": bool(payload.email),
+                        "password_changed": bool(payload.password),
+                    }
+                ),
+            },
+        )
     return {
         "user_id": user_id,
         "username": new_username,
         "role": new_role,
         "is_active": new_active,
-        "must_change_password": bool(payload.password)
+        "must_change_password": bool(payload.password),
     }
-
 
 
 def _apply_delete_user(user_id: int, actor):
@@ -1310,12 +1631,19 @@ def _apply_delete_user(user_id: int, actor):
         raise HTTPException(status_code=400, detail="You cannot delete your own account")
 
     with engine.begin() as connection:
-        target = connection.execute(text("""
+        target = (
+            connection.execute(
+                text("""
             SELECT user_id, username, role, is_active
             FROM app_users
             WHERE user_id = :uid
             FOR UPDATE
-        """), {"uid": user_id}).mappings().first()
+        """),
+                {"uid": user_id},
+            )
+            .mappings()
+            .first()
+        )
 
         if not target:
             raise HTTPException(status_code=404, detail="User not found")
@@ -1323,64 +1651,78 @@ def _apply_delete_user(user_id: int, actor):
             raise HTTPException(status_code=403, detail="Superadmin accounts cannot be deleted")
 
         if target["role"] == "ADMIN" and target["is_active"]:
-            admins = connection.execute(text("""
+            admins = connection.execute(
+                text("""
                 SELECT count(*)
                 FROM app_users
                 WHERE role = 'ADMIN' AND is_active = TRUE
-            """)).scalar_one()
+            """)
+            ).scalar_one()
             if admins <= 1:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Cannot delete the last active administrator"
-                )
+                raise HTTPException(status_code=400, detail="Cannot delete the last active administrator")
 
         # Preserve the audit record before removing the account.
-        connection.execute(text("""
+        connection.execute(
+            text("""
             INSERT INTO app_auth_audit(username, event_type, actor, detail)
             VALUES (:username, 'USER_DELETED', :actor, CAST(:detail AS jsonb))
-        """), {
-            "username": target["username"],
-            "actor": actor["username"],
-            "detail": json.dumps({
-                "deleted_user_id": user_id,
-                "role": target["role"],
-                "was_active": bool(target["is_active"])
-            })
-        })
+        """),
+            {
+                "username": target["username"],
+                "actor": actor["username"],
+                "detail": json.dumps(
+                    {"deleted_user_id": user_id, "role": target["role"], "was_active": bool(target["is_active"])}
+                ),
+            },
+        )
 
-        connection.execute(text("""
+        connection.execute(
+            text("""
             DELETE FROM app_users WHERE user_id = :uid
-        """), {"uid": user_id})
+        """),
+            {"uid": user_id},
+        )
 
-    return {
-        "message": "User account deleted",
-        "user_id": user_id,
-        "username": target["username"]
-    }
+    return {"message": "User account deleted", "user_id": user_id, "username": target["username"]}
 
 
 @app.get("/api/admin/auth-audit")
 def auth_audit(limit: int = 100, actor=Depends(require_roles("ADMIN"))):
     limit = max(1, min(limit, 500))
     with engine.connect() as connection:
-        rows = connection.execute(text("""
+        rows = (
+            connection.execute(
+                text("""
             SELECT audit_id,username,event_type,actor,detail,created_at
             FROM app_auth_audit ORDER BY created_at DESC LIMIT :limit
-        """), {"limit": limit}).mappings().all()
+        """),
+                {"limit": limit},
+            )
+            .mappings()
+            .all()
+        )
     return [dict(row) for row in rows]
+
 
 @app.get("/api/admin/activity-audit")
 def activity_audit(limit: int = 500, actor=Depends(require_roles("ADMIN"))):
     limit = max(1, min(limit, 2000))
     with engine.connect() as connection:
-        rows = connection.execute(text("""
+        rows = (
+            connection.execute(
+                text("""
             SELECT activity_id, user_id, username, role, action, resource,
                    activity_label, target_type, target_id, summary,
                    http_status, ip_address, user_agent, created_at
             FROM app_activity_audit
             ORDER BY created_at DESC, activity_id DESC
             LIMIT :limit
-        """), {"limit": limit}).mappings().all()
+        """),
+                {"limit": limit},
+            )
+            .mappings()
+            .all()
+        )
     return [dict(row) for row in rows]
 
 
@@ -1401,6 +1743,7 @@ def admin_alerts_read(payload: AlertsRead, actor=Depends(require_roles("ADMIN"))
 # HELPER FUNCTIONS
 # ============================================================
 
+
 def rowdict(row):
     return dict(row._mapping)
 
@@ -1414,7 +1757,7 @@ def ch_client():
         username=os.getenv("CLICKHOUSE_USER", "loan_user"),
         password=os.environ["CLICKHOUSE_PASSWORD"],
         database=os.getenv("CLICKHOUSE_DATABASE", "loan_dw"),
-        **cdc_monitor.clickhouse_tls()
+        **cdc_monitor.clickhouse_tls(),
     )
 
 
@@ -1436,16 +1779,16 @@ def ensure_warehouse_schema(client):
 # HOME PAGE
 # ============================================================
 
+
 @app.get("/", response_class=HTMLResponse)
 def home():
-    return Path("static/index.html").read_text(
-        encoding="utf-8"
-    )
+    return Path("static/index.html").read_text(encoding="utf-8")
 
 
 # ============================================================
 # HEALTH CHECK
 # ============================================================
+
 
 @app.get("/health")
 def health():
@@ -1453,14 +1796,11 @@ def health():
         with engine.connect() as connection:
             connection.execute(text("SELECT 1"))
 
-        return {
-            "status": "ok",
-            "database": "postgresql"
-        }
+        return {"status": "ok", "database": "postgresql"}
 
-    except Exception as exc:
+    except Exception:
         logger.exception("Health check failed")
-        raise HTTPException(status_code=503, detail="Database unavailable")
+        raise HTTPException(status_code=503, detail="Database unavailable") from None
 
 
 # ============================================================
@@ -1469,28 +1809,34 @@ def health():
 # MAKER-CHECKER: PRIVILEGED ACTION APPROVAL WORKFLOW
 # ============================================================
 
+
 class ApprovalReview(BaseModel):
     decision: str = Field(pattern=r"^(APPROVE|REJECT)$")
     comment: str = Field(default="", max_length=1000)
 
 
-def _queue_privileged_action(action_type, target_type, target_id, target_label,
-                             proposed_change, reason, actor):
+def _queue_privileged_action(action_type, target_type, target_id, target_label, proposed_change, reason, actor):
     if not reason or len(reason.strip()) < 8:
         raise HTTPException(status_code=400, detail="Provide a reason of at least 8 characters")
     if action_type == "USER_EDIT" and proposed_change.get("password"):
         raise HTTPException(status_code=400, detail="Use the dedicated password-reset workflow.")
     with engine.begin() as connection:
         # Serialize submissions so the same change cannot be queued twice.
-        connection.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                           {"key": f"approval:{action_type}:{target_id}"})
-        if connection.execute(text("""
+        connection.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"approval:{action_type}:{target_id}"}
+        )
+        if connection.execute(
+            text("""
             SELECT 1 FROM app_privileged_approvals
             WHERE action_type=:action_type AND target_id=:target_id
               AND status IN ('PENDING','APPROVING')
-        """), {"action_type": action_type, "target_id": str(target_id)}).first():
+        """),
+            {"action_type": action_type, "target_id": str(target_id)},
+        ).first():
             raise HTTPException(status_code=409, detail="A request for this change is already awaiting approval")
-        row = connection.execute(text("""
+        row = (
+            connection.execute(
+                text("""
             INSERT INTO app_privileged_approvals
                 (action_type,target_type,target_id,target_label,
                  requested_by_user_id,requested_by_username,requested_by_role,
@@ -1498,37 +1844,56 @@ def _queue_privileged_action(action_type, target_type, target_id, target_label,
             VALUES (:action_type,:target_type,:target_id,:target_label,
                     :uid,:username,:role,:reason,CAST(:change AS jsonb))
             RETURNING approval_id,status,requested_at
-        """), {
-            "action_type": action_type, "target_type": target_type,
-            "target_id": str(target_id), "target_label": str(target_label)[:180],
-            "uid": actor["user_id"], "username": actor["username"],
-            "role": actor["role"], "reason": reason.strip(),
-            "change": json.dumps(proposed_change, default=str)
-        }).mappings().one()
-    return {"message": "Submitted for independent approval. No changes have been applied.",
-            "approval_id": row["approval_id"], "status": row["status"],
-            "requested_at": row["requested_at"]}
+        """),
+                {
+                    "action_type": action_type,
+                    "target_type": target_type,
+                    "target_id": str(target_id),
+                    "target_label": str(target_label)[:180],
+                    "uid": actor["user_id"],
+                    "username": actor["username"],
+                    "role": actor["role"],
+                    "reason": reason.strip(),
+                    "change": json.dumps(proposed_change, default=str),
+                },
+            )
+            .mappings()
+            .one()
+        )
+    return {
+        "message": "Submitted for independent approval. No changes have been applied.",
+        "approval_id": row["approval_id"],
+        "status": row["status"],
+        "requested_at": row["requested_at"],
+    }
 
 
 @app.get("/api/admin/privileged-approvals")
-def list_privileged_approvals(status: str = "PENDING", limit: int = 200,
-                              actor=Depends(require_roles("ADMIN"))):
+def list_privileged_approvals(status: str = "PENDING", limit: int = 200, actor=Depends(require_roles("ADMIN"))):
     status = status.strip().upper()
     if status not in {"ALL", "PENDING", "APPROVING", "APPROVED", "REJECTED", "FAILED"}:
         raise HTTPException(status_code=400, detail="Invalid approval status")
     limit = max(1, min(limit, 500))
     clause = "" if status == "ALL" else "WHERE status=:status"
     params = {"limit": limit}
-    if status != "ALL": params["status"] = status
+    if status != "ALL":
+        params["status"] = status
     with engine.connect() as connection:
-        rows = connection.execute(text(f"""
+        rows = (
+            connection.execute(
+                text(f"""
             SELECT approval_id,action_type,target_type,target_id,target_label,
                    requested_by_user_id,requested_by_username,requested_by_role,
                    reason,proposed_change,status,reviewed_by_username,
                    review_comment,requested_at,reviewed_at,executed_at
             FROM app_privileged_approvals {clause}
             ORDER BY requested_at DESC LIMIT :limit
-        """), params).mappings().all()
+        """),
+                params,
+            )
+            .mappings()
+            .all()
+        )
     items = []
     for row in rows:
         item = dict(row)
@@ -1563,14 +1928,21 @@ def add_current_values(items):
 
 
 @app.post("/api/admin/privileged-approvals/{approval_id}/review")
-def review_privileged_approval(approval_id: int, payload: ApprovalReview,
-                               actor=Depends(require_roles("ADMIN"))):
+def review_privileged_approval(approval_id: int, payload: ApprovalReview, actor=Depends(require_roles("ADMIN"))):
     with engine.begin() as connection:
-        request_row = connection.execute(text("""
+        request_row = (
+            connection.execute(
+                text("""
             SELECT * FROM app_privileged_approvals
             WHERE approval_id=:id FOR UPDATE
-        """), {"id": approval_id}).mappings().first()
-        if not request_row: raise HTTPException(status_code=404, detail="Approval request not found")
+        """),
+                {"id": approval_id},
+            )
+            .mappings()
+            .first()
+        )
+        if not request_row:
+            raise HTTPException(status_code=404, detail="Approval request not found")
         if request_row["status"] != "PENDING":
             raise HTTPException(status_code=409, detail="This request has already been reviewed or claimed")
         if int(request_row["requested_by_user_id"]) == int(actor["user_id"]):
@@ -1578,122 +1950,195 @@ def review_privileged_approval(approval_id: int, payload: ApprovalReview,
         if payload.decision == "REJECT":
             if len(payload.comment.strip()) < 5:
                 raise HTTPException(status_code=400, detail="Explain the rejection (at least 5 characters)")
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 UPDATE app_privileged_approvals
-                SET status='REJECTED',proposed_change=proposed_change - 'password_hash',reviewed_by_user_id=:uid,reviewed_by_username=:username,
+                SET status='REJECTED', proposed_change=proposed_change - 'password_hash',
+                    reviewed_by_user_id=:uid, reviewed_by_username=:username,
                     review_comment=:comment,reviewed_at=NOW()
                 WHERE approval_id=:id
-            """), {"uid": actor["user_id"], "username": actor["username"],
-                   "comment": payload.comment.strip(), "id": approval_id})
-            return {"message": "Request rejected. No changes were applied.",
-                    "approval_id": approval_id, "status": "REJECTED"}
-        connection.execute(text("""
+            """),
+                {
+                    "uid": actor["user_id"],
+                    "username": actor["username"],
+                    "comment": payload.comment.strip(),
+                    "id": approval_id,
+                },
+            )
+            return {
+                "message": "Request rejected. No changes were applied.",
+                "approval_id": approval_id,
+                "status": "REJECTED",
+            }
+        connection.execute(
+            text("""
             UPDATE app_privileged_approvals
             SET status='APPROVING',reviewed_by_user_id=:uid,reviewed_by_username=:username,
                 review_comment=:comment,reviewed_at=NOW()
             WHERE approval_id=:id
-        """), {"uid": actor["user_id"], "username": actor["username"],
-               "comment": payload.comment.strip(), "id": approval_id})
+        """),
+            {
+                "uid": actor["user_id"],
+                "username": actor["username"],
+                "comment": payload.comment.strip(),
+                "id": approval_id,
+            },
+        )
 
     proposed = request_row["proposed_change"]
-    if isinstance(proposed, str): proposed = json.loads(proposed)
+    if isinstance(proposed, str):
+        proposed = json.loads(proposed)
     proposed = pii.reveal(dict(proposed))
     target_id = int(request_row["target_id"])
     try:
         action = request_row["action_type"]
         if action == "USER_EDIT":
-            clean = {k:v for k,v in proposed.items() if k in {"username","email","role","is_active"}}
+            clean = {k: v for k, v in proposed.items() if k in {"username", "email", "role", "is_active"}}
             _apply_update_user(target_id, UserUpdate(reason=request_row["reason"], **clean), actor)
         elif action == "USER_DELETE":
             _apply_delete_user(target_id, actor)
         elif action == "USER_PASSWORD_RESET":
             with engine.begin() as connection:
-                target = connection.execute(text("""
+                target = (
+                    connection.execute(
+                        text("""
                     SELECT username, role, password_hash FROM app_users
                     WHERE user_id=:uid FOR UPDATE
-                """), {"uid": target_id}).mappings().first()
+                """),
+                        {"uid": target_id},
+                    )
+                    .mappings()
+                    .first()
+                )
                 if not target:
                     raise HTTPException(status_code=404, detail="User not found")
                 # The target may have been promoted after the request was queued.
                 if target["role"] == "SUPERADMIN":
                     raise HTTPException(status_code=403, detail="Superadmin credentials are protected")
-                connection.execute(text("""
+                connection.execute(
+                    text("""
                     INSERT INTO app_password_history(user_id,password_hash) VALUES (:uid,:hash)
-                """), {"uid": target_id, "hash": target["password_hash"]})
+                """),
+                    {"uid": target_id, "hash": target["password_hash"]},
+                )
                 prune_password_history(connection, target_id)
-                connection.execute(text("""
+                connection.execute(
+                    text("""
                     UPDATE app_users SET password_hash=:password_hash,
                         password_changed_at=NOW(), must_change_password=TRUE,
                         failed_login_attempts=0, locked_until=NULL, updated_at=NOW()
                     WHERE user_id=:uid
-                """), {"password_hash": proposed["password_hash"], "uid": target_id})
-                connection.execute(text("""
+                """),
+                    {"password_hash": proposed["password_hash"], "uid": target_id},
+                )
+                connection.execute(
+                    text("""
                     INSERT INTO app_auth_audit(username,event_type,actor,detail)
                     VALUES (:username,'PASSWORD_RESET_APPROVED',:actor,
                             CAST(:detail AS jsonb))
-                """), {"username": target["username"], "actor": actor["username"],
-                       "detail": json.dumps({"approved_by": actor["username"]})})
+                """),
+                    {
+                        "username": target["username"],
+                        "actor": actor["username"],
+                        "detail": json.dumps({"approved_by": actor["username"]}),
+                    },
+                )
         elif action == "LOAN_EDIT":
-            clean = {k:v for k,v in proposed.items() if k in {"customer_name","phone","city","product_code","loan_amount"}}
+            clean = {
+                k: v
+                for k, v in proposed.items()
+                if k in {"customer_name", "phone", "city", "product_code", "loan_amount"}
+            }
             _apply_edit_loan(target_id, LoanEdit(reason=request_row["reason"], **clean), actor, request_row)
         elif action == "LOAN_DELETE":
             _apply_delete_loan(target_id, actor, request_row)
         else:
             raise RuntimeError("Unsupported privileged action")
         with engine.begin() as connection:
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 UPDATE app_privileged_approvals SET status='APPROVED',executed_at=NOW(),
                     proposed_change=proposed_change - 'password_hash'
                 WHERE approval_id=:id AND status='APPROVING'
-            """), {"id": approval_id})
-        return {"message": "Approved and executed successfully.",
-                "approval_id": approval_id, "status": "APPROVED"}
+            """),
+                {"id": approval_id},
+            )
+        return {"message": "Approved and executed successfully.", "approval_id": approval_id, "status": "APPROVED"}
     except Exception as exc:
         logger.exception("Approval execution failed for request %s", approval_id)
         with engine.begin() as connection:
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 UPDATE app_privileged_approvals SET status='FAILED',
                     proposed_change=proposed_change - 'password_hash',
                     review_comment=COALESCE(review_comment,'') || :failure
                 WHERE approval_id=:id
-            """), {"failure": ("\nExecution failed: " + str(getattr(exc, "detail", exc)))[:900], "id": approval_id})
-        if isinstance(exc, HTTPException): raise
-        raise HTTPException(status_code=409, detail="Approval recorded, but execution failed. Review the audit trail.")
+            """),
+                {"failure": ("\nExecution failed: " + str(getattr(exc, "detail", exc)))[:900], "id": approval_id},
+            )
+        if isinstance(exc, HTTPException):
+            raise
+        raise HTTPException(
+            status_code=409, detail="Approval recorded, but execution failed. Review the audit trail."
+        ) from exc
 
 
 @app.post("/api/admin/users/{user_id}/unlock")
 def unlock_user(user_id: int, payload: ChangeReason, actor=Depends(require_roles("SUPERADMIN"))):
     """Clear a sign-in lock at once. Password, role and status are not changed."""
     with engine.begin() as connection:
-        target = connection.execute(text("""
+        target = (
+            connection.execute(
+                text("""
             SELECT username, locked_until > NOW() AS locked FROM app_users
             WHERE user_id=:uid FOR UPDATE
-        """), {"uid": user_id}).mappings().first()
+        """),
+                {"uid": user_id},
+            )
+            .mappings()
+            .first()
+        )
         if not target:
             raise HTTPException(status_code=404, detail="User not found")
         if not target["locked"]:
             raise HTTPException(status_code=409, detail="This account is not locked")
-        connection.execute(text("""
+        connection.execute(
+            text("""
             UPDATE app_users SET failed_login_attempts=0, locked_until=NULL, updated_at=NOW()
             WHERE user_id=:uid
-        """), {"uid": user_id})
-        connection.execute(text("""
+        """),
+            {"uid": user_id},
+        )
+        connection.execute(
+            text("""
             INSERT INTO app_auth_audit(username,event_type,actor,detail)
             VALUES (:username,'ACCOUNT_UNLOCKED',:actor,CAST(:detail AS jsonb))
-        """), {"username": target["username"], "actor": actor["username"],
-               "detail": json.dumps({"reason": payload.reason})})
+        """),
+            {
+                "username": target["username"],
+                "actor": actor["username"],
+                "detail": json.dumps({"reason": payload.reason}),
+            },
+        )
     return {"message": "Account unlocked", "user_id": user_id, "username": target["username"]}
 
 
 @app.patch("/api/admin/users/{user_id}", status_code=202)
 def update_user(user_id: int, payload: UserUpdate, actor=Depends(require_roles("ADMIN"))):
     with engine.connect() as connection:
-        target = connection.execute(text(
-            "SELECT username, role, password_hash FROM app_users WHERE user_id=:id"
-        ), {"id": user_id}).mappings().first()
-        if not target: raise HTTPException(status_code=404, detail="User not found")
+        target = (
+            connection.execute(
+                text("SELECT username, role, password_hash FROM app_users WHERE user_id=:id"), {"id": user_id}
+            )
+            .mappings()
+            .first()
+        )
+        if not target:
+            raise HTTPException(status_code=404, detail="User not found")
         if target["role"] == "SUPERADMIN":
-            raise HTTPException(status_code=403, detail="Superadmin accounts are protected from standard account changes")
+            raise HTTPException(
+                status_code=403, detail="Superadmin accounts are protected from standard account changes"
+            )
         if payload.role is not None:
             ensure_assignable_role(connection, payload.role, actor)
         if payload.password is not None:
@@ -1701,16 +2146,18 @@ def update_user(user_id: int, payload: UserUpdate, actor=Depends(require_roles("
             enforce_password_history(connection, user_id, payload.password, target["password_hash"])
     proposed = payload.model_dump(exclude_unset=True, exclude_none=True)
     proposed.pop("reason", None)
-    if not proposed: raise HTTPException(status_code=400, detail="No account changes supplied")
+    if not proposed:
+        raise HTTPException(status_code=400, detail="No account changes supplied")
     if "password" in proposed and len(proposed) > 1:
         raise HTTPException(status_code=400, detail="Submit a password reset separately from other account changes")
     if "password" in proposed:
         proposed = {"password_hash": hash_password(proposed["password"])}
-        return _queue_privileged_action("USER_PASSWORD_RESET","Platform user",user_id,
-                                        target["username"],proposed,
-                                        payload.reason, actor)
-    return _queue_privileged_action("USER_EDIT","Platform user",user_id,target["username"],
-                                    proposed,payload.reason,actor)
+        return _queue_privileged_action(
+            "USER_PASSWORD_RESET", "Platform user", user_id, target["username"], proposed, payload.reason, actor
+        )
+    return _queue_privileged_action(
+        "USER_EDIT", "Platform user", user_id, target["username"], proposed, payload.reason, actor
+    )
 
 
 @app.delete("/api/admin/users/{user_id}", status_code=202)
@@ -1718,20 +2165,30 @@ def delete_user(user_id: int, payload: ChangeReason, actor=Depends(require_roles
     if int(actor["user_id"]) == int(user_id):
         raise HTTPException(status_code=400, detail="You cannot request deletion of your own account")
     with engine.connect() as connection:
-        target = connection.execute(text(
-            "SELECT username,role,is_active FROM app_users WHERE user_id=:id"
-        ), {"id": user_id}).mappings().first()
-    if not target: raise HTTPException(status_code=404, detail="User not found")
+        target = (
+            connection.execute(text("SELECT username,role,is_active FROM app_users WHERE user_id=:id"), {"id": user_id})
+            .mappings()
+            .first()
+        )
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
     if target["role"] == "SUPERADMIN":
         raise HTTPException(status_code=403, detail="Superadmin accounts cannot be deleted")
-    return _queue_privileged_action("USER_DELETE","Platform user",user_id,target["username"],
-                                    {"role":target["role"],"is_active":target["is_active"]},
-                                    payload.reason,actor)
+    return _queue_privileged_action(
+        "USER_DELETE",
+        "Platform user",
+        user_id,
+        target["username"],
+        {"role": target["role"], "is_active": target["is_active"]},
+        payload.reason,
+        actor,
+    )
 
 
 @app.patch("/api/loans/{loan_id}", status_code=202)
-def edit_loan(loan_id: int, payload: LoanEdit,
-              user=Depends(require_roles("ADMIN", "LOAN_OFFICER", permission=("loans", "edit")))):
+def edit_loan(
+    loan_id: int, payload: LoanEdit, user=Depends(require_roles("ADMIN", "LOAN_OFFICER", permission=("loans", "edit")))
+):
     with engine.connect() as connection:
         target = get_loan(connection, loan_id)
     reject_if(loan_policy.edit_blocked_reason(target))
@@ -1739,24 +2196,34 @@ def edit_loan(loan_id: int, payload: LoanEdit,
     proposed["loan_amount"] = str(payload.loan_amount)
     if customer_encryption:
         proposed = pii.seal(proposed)
-    return _queue_privileged_action("LOAN_EDIT","Loan application",loan_id,
-                                    target["application_number"],proposed,payload.reason,user)
+    return _queue_privileged_action(
+        "LOAN_EDIT", "Loan application", loan_id, target["application_number"], proposed, payload.reason, user
+    )
 
 
 @app.delete("/api/loans/{loan_id}", status_code=202)
-def delete_loan(loan_id: int, payload: ChangeReason,
-                user=Depends(require_roles("ADMIN", "LOAN_OFFICER", permission=("loans", "delete")))):
+def delete_loan(
+    loan_id: int,
+    payload: ChangeReason,
+    user=Depends(require_roles("ADMIN", "LOAN_OFFICER", permission=("loans", "delete"))),
+):
     with engine.connect() as connection:
         target = get_loan(connection, loan_id)
         reject_if(loan_policy.delete_blocked_reason(target, loan_events(connection, target)))
-    return _queue_privileged_action("LOAN_DELETE","Loan application",loan_id,
-                                    target["application_number"],{"loan_status":target["loan_status"]},
-                                    payload.reason,user)
-
+    return _queue_privileged_action(
+        "LOAN_DELETE",
+        "Loan application",
+        loan_id,
+        target["application_number"],
+        {"loan_status": target["loan_status"]},
+        payload.reason,
+        user,
+    )
 
 
 # LOAN WORKFLOW SUPPORT
 # ============================================================
+
 
 def reject_if(reason, status_code=409):
     if reason:
@@ -1764,7 +2231,10 @@ def reject_if(reason, status_code=409):
 
 
 def get_loan(connection, loan_id: int, lock: bool = False):
-    row = connection.execute(text("""
+    row = (
+        connection.execute(
+            text(
+                """
         SELECT l.loan_id, l.application_number, l.customer_id, l.product_id, l.loan_amount,
                l.tenor_months, l.loan_purpose, l.loan_status, l.created_at, l.updated_at,
                c.customer_name, c.phone, c.city,
@@ -1773,7 +2243,14 @@ def get_loan(connection, loan_id: int, lock: bool = False):
         JOIN customers c USING (customer_id)
         JOIN loan_products p USING (product_id)
         WHERE l.loan_id = :id
-    """ + (" FOR UPDATE OF l" if lock else "")), {"id": loan_id}).mappings().first()
+    """
+                + (" FOR UPDATE OF l" if lock else "")
+            ),
+            {"id": loan_id},
+        )
+        .mappings()
+        .first()
+    )
     if not row:
         raise HTTPException(status_code=404, detail="Loan application not found")
     return pii.reveal(dict(row))
@@ -1781,24 +2258,53 @@ def get_loan(connection, loan_id: int, lock: bool = False):
 
 def loan_events(connection, loan):
     # The time filter ignores events of an earlier loan whose ID was reused.
-    return [dict(row) for row in connection.execute(text("""
+    return [
+        dict(row)
+        for row in connection.execute(
+            text("""
         SELECT event_id, event_type, old_status, new_status, reason_code, comment, loan_amount,
                actor_user_id, actor_username, actor_role, created_at
         FROM app_loan_workflow
         WHERE loan_id = :id AND created_at >= :since
         ORDER BY event_id
-    """), {"id": loan["loan_id"], "since": loan["created_at"]}).mappings()]
+    """),
+            {"id": loan["loan_id"], "since": loan["created_at"]},
+        ).mappings()
+    ]
 
 
-def add_loan_event(connection, loan_id, application_number, event_type, user,
-                   old_status=None, new_status=None, amount=None, reason_code=None, comment=None):
-    connection.execute(text("""
+def add_loan_event(
+    connection,
+    loan_id,
+    application_number,
+    event_type,
+    user,
+    old_status=None,
+    new_status=None,
+    amount=None,
+    reason_code=None,
+    comment=None,
+):
+    connection.execute(
+        text("""
         INSERT INTO app_loan_workflow(loan_id, application_number, event_type, old_status, new_status,
             reason_code, comment, loan_amount, actor_user_id, actor_username, actor_role)
         VALUES (:id, :number, :type, :old, :new, :code, :comment, :amount, :uid, :username, :role)
-    """), {"id": loan_id, "number": application_number, "type": event_type, "old": old_status,
-           "new": new_status, "code": reason_code, "comment": comment, "amount": amount,
-           "uid": user["user_id"], "username": user["username"], "role": user["role"]})
+    """),
+        {
+            "id": loan_id,
+            "number": application_number,
+            "type": event_type,
+            "old": old_status,
+            "new": new_status,
+            "code": reason_code,
+            "comment": comment,
+            "amount": amount,
+            "uid": user["user_id"],
+            "username": user["username"],
+            "role": user["role"],
+        },
+    )
     detail = activity_detail.get()
     if detail is not None:
         change = f": {old_status} to {new_status}" if event_type == "STATUS_CHANGE" else ""
@@ -1807,11 +2313,14 @@ def add_loan_event(connection, loan_id, application_number, event_type, user,
 
 
 def pending_loan_change(connection, loan_id: int):
-    return connection.execute(text("""
+    return connection.execute(
+        text("""
         SELECT action_type FROM app_privileged_approvals
         WHERE target_id = :id AND action_type IN ('LOAN_EDIT','LOAN_DELETE')
           AND status IN ('PENDING','APPROVING') LIMIT 1
-    """), {"id": str(loan_id)}).scalar()
+    """),
+        {"id": str(loan_id)},
+    ).scalar()
 
 
 def has_authority(user, new_status: str) -> bool:
@@ -1829,12 +2338,20 @@ def visible_phone(user, phone):
 # LOAN PRODUCTS
 # ============================================================
 
+
 @app.get("/api/products")
-def products(user=Depends(require_roles(
-    "ADMIN", "LOAN_OFFICER", "ANALYST", "DEMO",
-    # Loan forms need the product list too.
-    permission=[("products", "view"), ("loans", "create"), ("loans", "edit")]
-))):
+def products(
+    user=Depends(
+        require_roles(
+            "ADMIN",
+            "LOAN_OFFICER",
+            "ANALYST",
+            "DEMO",
+            # Loan forms need the product list too.
+            permission=[("products", "view"), ("loans", "create"), ("loans", "edit")],
+        )
+    ),
+):
     query = text("""
         SELECT
             product_id,
@@ -1851,22 +2368,22 @@ def products(user=Depends(require_roles(
 
         return [rowdict(row) for row in rows]
 
-    except Exception as exc:
+    except Exception:
         logger.exception("Unable to retrieve loan products")
-        raise HTTPException(status_code=500, detail="Unable to retrieve loan products")
+        raise HTTPException(status_code=500, detail="Unable to retrieve loan products") from None
 
 
 # ============================================================
 # CREATE LOAN APPLICATION
 # ============================================================
 
-@app.post("/api/loans", status_code=201)
-def create_loan(payload: LoanCreate,
-                user=Depends(require_roles("ADMIN", "LOAN_OFFICER", "DEMO", permission=("loans", "create")))):
 
+@app.post("/api/loans", status_code=201)
+def create_loan(
+    payload: LoanCreate, user=Depends(require_roles("ADMIN", "LOAN_OFFICER", "DEMO", permission=("loans", "create")))
+):
     try:
         with engine.begin() as connection:
-
             # 1. Validate loan product
             product = connection.execute(
                 text("""
@@ -1874,14 +2391,11 @@ def create_loan(payload: LoanCreate,
                     FROM loan_products
                     WHERE product_code = :code
                 """),
-                {"code": payload.product_code}
+                {"code": payload.product_code},
             ).fetchone()
 
             if not product:
-                raise HTTPException(
-                    status_code=400,
-                    detail="Unknown loan product"
-                )
+                raise HTTPException(status_code=400, detail="Unknown loan product")
 
             # 2. Find or register the customer. An application never changes an
             # existing customer record; that requires an approved amendment.
@@ -1892,9 +2406,15 @@ def create_loan(payload: LoanCreate,
                     VALUES (:name, :phone, :city, :digest)
                     ON CONFLICT (phone_digest) DO NOTHING
                     RETURNING customer_id"""
-                lookup = "SELECT customer_id, customer_name, city FROM customers WHERE phone_digest = :digest FOR UPDATE"
-                values = {"name": pii.encrypt(name, "customer_name"), "phone": pii.encrypt(phone, "phone"),
-                          "city": city, "digest": pii.phone_digest(phone)}
+                lookup = (
+                    "SELECT customer_id, customer_name, city FROM customers WHERE phone_digest = :digest FOR UPDATE"
+                )
+                values = {
+                    "name": pii.encrypt(name, "customer_name"),
+                    "phone": pii.encrypt(phone, "phone"),
+                    "city": city,
+                    "digest": pii.phone_digest(phone),
+                }
             else:
                 insert = """
                     INSERT INTO customers (customer_name, phone, city)
@@ -1907,13 +2427,15 @@ def create_loan(payload: LoanCreate,
 
             if not customer:
                 customer = connection.execute(text(lookup), values).fetchone()
-                if (pii.decrypt(customer.customer_name, "customer_name").strip().lower() != name.lower()
-                        or customer.city.strip().lower() != city.lower()):
+                if (
+                    pii.decrypt(customer.customer_name, "customer_name").strip().lower() != name.lower()
+                    or customer.city.strip().lower() != city.lower()
+                ):
                     raise HTTPException(
                         status_code=409,
                         detail="This phone number belongs to an existing customer with a different name "
-                               "or city. Verify the customer's identity and use the registered details, "
-                               "or request an amendment."
+                        "or city. Verify the customer's identity and use the registered details, "
+                        "or request an amendment.",
                     )
                 if connection.execute(
                     text("""
@@ -1922,12 +2444,14 @@ def create_loan(payload: LoanCreate,
                           AND loan_amount = :amount AND loan_status = 'PENDING'
                           AND created_at > NOW() - INTERVAL '10 minutes'
                     """),
-                    {"customer_id": customer.customer_id, "product_id": product.product_id,
-                     "amount": payload.loan_amount}
+                    {
+                        "customer_id": customer.customer_id,
+                        "product_id": product.product_id,
+                        "amount": payload.loan_amount,
+                    },
                 ).first():
                     raise HTTPException(
-                        status_code=409,
-                        detail="An identical application for this customer was just submitted"
+                        status_code=409, detail="An identical application for this customer was just submitted"
                     )
 
             # 3. Create loan application
@@ -1958,8 +2482,8 @@ def create_loan(payload: LoanCreate,
                     "product_id": product.product_id,
                     "amount": payload.loan_amount,
                     "tenor": payload.tenor_months,
-                    "purpose": payload.loan_purpose.strip()
-                }
+                    "purpose": payload.loan_purpose.strip(),
+                },
             ).fetchone()
 
             # 4. Generate application number
@@ -1971,10 +2495,7 @@ def create_loan(payload: LoanCreate,
                     SET application_number = :number
                     WHERE loan_id = :loan_id
                 """),
-                {
-                    "number": application_number,
-                    "loan_id": loan.loan_id
-                }
+                {"number": application_number, "loan_id": loan.loan_id},
             )
 
             # 5. Record initial loan status
@@ -1993,38 +2514,45 @@ def create_loan(payload: LoanCreate,
                         :changed_by
                     )
                 """),
-                {"loan_id": loan.loan_id, "changed_by": user["username"]}
+                {"loan_id": loan.loan_id, "changed_by": user["username"]},
             )
-            add_loan_event(connection, loan.loan_id, application_number, "CREATED", user,
-                           new_status="PENDING", amount=payload.loan_amount)
+            add_loan_event(
+                connection,
+                loan.loan_id,
+                application_number,
+                "CREATED",
+                user,
+                new_status="PENDING",
+                amount=payload.loan_amount,
+            )
 
         return {
             "message": "Submitted successfully",
             "loan_id": loan.loan_id,
             "application_number": application_number,
             "status": "PENDING",
-            "created_at": loan.created_at.isoformat()
+            "created_at": loan.created_at.isoformat(),
         }
 
     except HTTPException:
         raise
 
-    except Exception as exc:
+    except Exception:
         logger.exception("Unable to create loan application")
-        raise HTTPException(status_code=500, detail="Unable to create loan application")
+        raise HTTPException(status_code=500, detail="Unable to create loan application") from None
 
 
 # ============================================================
 # LIST LOAN APPLICATIONS
 # ============================================================
 
+
 @app.get("/api/loans")
 def list_loans(
-    status: Optional[str] = None,
-    search: Optional[str] = None,
-    user=Depends(require_roles("ADMIN", "LOAN_OFFICER", "ANALYST", "DEMO", permission=("loans", "view")))
+    status: str | None = None,
+    search: str | None = None,
+    user=Depends(require_roles("ADMIN", "LOAN_OFFICER", "ANALYST", "DEMO", permission=("loans", "view"))),
 ):
-
     # Normalize optional filters
     status = status.strip().upper() if status and status.strip() else None
     search = search.strip() if search and search.strip() else None
@@ -2076,39 +2604,42 @@ def list_loans(
                 {
                     "status": status,
                     # Names are encrypted, so a search reads more rows and filters here.
-                    "limit": 5000 if search else 250
-                }
+                    "limit": 5000 if search else 250,
+                },
             ).fetchall()
 
         loans = []
         needle = search.lower() if search else None
         for row in rows:
             loan = pii.reveal(rowdict(row))
-            if needle and needle not in (loan["customer_name"] or "").lower() \
-                    and needle not in loan["application_number"].lower() and search != loan["phone"]:
+            if (
+                needle
+                and needle not in (loan["customer_name"] or "").lower()
+                and needle not in loan["application_number"].lower()
+                and search != loan["phone"]
+            ):
                 continue
             if len(loans) >= 250:
                 break
             loan["phone"] = visible_phone(user, loan["phone"])
             loan["can_edit"] = loan_policy.edit_blocked_reason(loan) is None and not loan["change_pending"]
-            loan["can_delete"] = (loan["loan_status"] in ("PENDING", "CANCELLED")
-                                  and not loan["change_pending"])
+            loan["can_delete"] = loan["loan_status"] in ("PENDING", "CANCELLED") and not loan["change_pending"]
             loans.append(loan)
         return loans
 
-    except Exception as exc:
+    except Exception:
         logger.exception("Unable to retrieve loan applications")
-        raise HTTPException(status_code=500, detail="Unable to retrieve loan applications")
+        raise HTTPException(status_code=500, detail="Unable to retrieve loan applications") from None
 
 
 # ============================================================
 # REVIEW ONE LOAN APPLICATION
 # ============================================================
 
+
 @app.get("/api/loans/{loan_id}")
 def loan_detail(
-    loan_id: int,
-    user=Depends(require_roles("ADMIN", "LOAN_OFFICER", "ANALYST", "DEMO", permission=("loans", "view")))
+    loan_id: int, user=Depends(require_roles("ADMIN", "LOAN_OFFICER", "ANALYST", "DEMO", permission=("loans", "view")))
 ):
     with engine.connect() as connection:
         loan = get_loan(connection, loan_id)
@@ -2120,25 +2651,33 @@ def loan_detail(
         if not has_authority(user, status):
             continue
         reason = loan_policy.blocked_reason(status, loan, events, user, bool(change_pending))
-        actions.append({
-            "status": status, "allowed": reason is None, "blocked_reason": reason,
-            "reason_codes": loan_policy.REASON_CODES.get(status, {})
-        })
+        actions.append(
+            {
+                "status": status,
+                "allowed": reason is None,
+                "blocked_reason": reason,
+                "reason_codes": loan_policy.REASON_CODES.get(status, {}),
+            }
+        )
 
     loan["phone"] = visible_phone(user, loan["phone"])
-    # Reviewer comments are internal; training users see only the status trail.
+    # Reviewer comments are internal; demo users see only the status trail.
     if user["role"] == "DEMO":
         for event in events:
             event["comment"] = event["reason_code"] = None
     for event in events:
         event.pop("actor_user_id")
-    loan.update({
-        "events": events, "actions": actions, "change_pending": change_pending,
-        "approvals_required": loan_policy.approvals_required(loan["loan_amount"]),
-        "approvals_obtained": len(loan_policy.current_approvals(events))
-                              + sum(e["new_status"] == "APPROVED" for e in events[-1:]),
-        "dual_approval_threshold": float(loan_policy.DUAL_APPROVAL_THRESHOLD),
-    })
+    loan.update(
+        {
+            "events": events,
+            "actions": actions,
+            "change_pending": change_pending,
+            "approvals_required": loan_policy.approvals_required(loan["loan_amount"]),
+            "approvals_obtained": len(loan_policy.current_approvals(events))
+            + sum(e["new_status"] == "APPROVED" for e in events[-1:]),
+            "dual_approval_threshold": float(loan_policy.DUAL_APPROVAL_THRESHOLD),
+        }
+    )
     return loan
 
 
@@ -2146,12 +2685,8 @@ def loan_detail(
 # EDIT LOAN APPLICATION DETAILS
 # ============================================================
 
-def _apply_edit_loan(
-    loan_id: int,
-    payload: LoanEdit,
-    user,
-    request_row
-):
+
+def _apply_edit_loan(loan_id: int, payload: LoanEdit, user, request_row):
     """
     Customer fields update the shared customer record.
     Product and amount update only this loan application.
@@ -2167,7 +2702,7 @@ def _apply_edit_loan(
                     FROM loan_products
                     WHERE product_code = :product_code
                 """),
-                {"product_code": payload.product_code.strip()}
+                {"product_code": payload.product_code.strip()},
             ).fetchone()
 
             if not product:
@@ -2175,12 +2710,19 @@ def _apply_edit_loan(
 
             # Customer details are shared across applications for this customer.
             name, phone = payload.customer_name.strip(), payload.phone.strip()
-            values = {"customer_name": name, "phone": phone, "city": payload.city.strip(),
-                      "customer_id": loan["customer_id"]}
+            values = {
+                "customer_name": name,
+                "phone": phone,
+                "city": payload.city.strip(),
+                "customer_id": loan["customer_id"],
+            }
             digest = ""
             if customer_encryption:
-                values.update(customer_name=pii.encrypt(name, "customer_name"), phone=pii.encrypt(phone, "phone"),
-                              digest=pii.phone_digest(phone))
+                values.update(
+                    customer_name=pii.encrypt(name, "customer_name"),
+                    phone=pii.encrypt(phone, "phone"),
+                    digest=pii.phone_digest(phone),
+                )
                 digest = ", phone_digest = :digest"
             connection.execute(
                 text(f"""
@@ -2191,7 +2733,7 @@ def _apply_edit_loan(
                         updated_at = NOW()
                     WHERE customer_id = :customer_id
                 """),
-                values
+                values,
             )
 
             # Product and amount belong only to the selected loan application.
@@ -2203,22 +2745,23 @@ def _apply_edit_loan(
                         updated_at = NOW()
                     WHERE loan_id = :loan_id
                 """),
-                {
-                    "product_id": product.product_id,
-                    "loan_amount": payload.loan_amount,
-                    "loan_id": loan_id
-                }
+                {"product_id": product.product_id, "loan_amount": payload.loan_amount, "loan_id": loan_id},
             )
 
             # The requester is a maker of the amended terms, and the amendment
             # voids any first approval given on the earlier terms.
             add_loan_event(
-                connection, loan_id, loan["application_number"], "EDITED",
-                {"user_id": request_row["requested_by_user_id"],
-                 "username": request_row["requested_by_username"],
-                 "role": request_row["requested_by_role"]},
+                connection,
+                loan_id,
+                loan["application_number"],
+                "EDITED",
+                {
+                    "user_id": request_row["requested_by_user_id"],
+                    "username": request_row["requested_by_username"],
+                    "role": request_row["requested_by_role"],
+                },
                 amount=payload.loan_amount,
-                comment=f"{payload.reason} (approved by {user['username']})"
+                comment=f"{payload.reason} (approved by {user['username']})",
             )
 
         return {
@@ -2226,7 +2769,7 @@ def _apply_edit_loan(
             "loan_id": loan_id,
             "customer_name": payload.customer_name.strip(),
             "product_code": payload.product_code.strip(),
-            "loan_amount": float(payload.loan_amount)
+            "loan_amount": float(payload.loan_amount),
         }
 
     except HTTPException:
@@ -2234,23 +2777,18 @@ def _apply_edit_loan(
     except Exception as exc:
         if isinstance(exc, IntegrityError):
             raise HTTPException(
-                status_code=409,
-                detail="This phone number is already assigned to another customer"
-            )
+                status_code=409, detail="This phone number is already assigned to another customer"
+            ) from exc
         logger.exception("Unable to edit loan application")
-        raise HTTPException(status_code=500, detail="Unable to update loan application")
-
+        raise HTTPException(status_code=500, detail="Unable to update loan application") from exc
 
 
 # ============================================================
 # DELETE LOAN APPLICATION
 # ============================================================
 
-def _apply_delete_loan(
-    loan_id: int,
-    user,
-    request_row
-):
+
+def _apply_delete_loan(loan_id: int, user, request_row):
     """
     Permanently delete one loan application and its status-history rows.
     The customer master record is intentionally retained.
@@ -2260,29 +2798,41 @@ def _apply_delete_loan(
             loan = get_loan(connection, loan_id, lock=True)
             reject_if(loan_policy.delete_blocked_reason(loan, loan_events(connection, loan)))
             add_loan_event(
-                connection, loan_id, loan["application_number"], "DELETED",
-                {"user_id": request_row["requested_by_user_id"],
-                 "username": request_row["requested_by_username"],
-                 "role": request_row["requested_by_role"]},
-                old_status=loan["loan_status"], amount=loan["loan_amount"],
-                comment=f"{request_row['reason']} (approved by {user['username']})"
+                connection,
+                loan_id,
+                loan["application_number"],
+                "DELETED",
+                {
+                    "user_id": request_row["requested_by_user_id"],
+                    "username": request_row["requested_by_username"],
+                    "role": request_row["requested_by_role"],
+                },
+                old_status=loan["loan_status"],
+                amount=loan["loan_amount"],
+                comment=f"{request_row['reason']} (approved by {user['username']})",
             )
 
             # Remove dependent status history first to satisfy the FK relationship.
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 DELETE FROM loan_status_history
                 WHERE loan_id = :loan_id
-            """), {"loan_id": loan_id})
+            """),
+                {"loan_id": loan_id},
+            )
 
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 DELETE FROM loan_applications
                 WHERE loan_id = :loan_id
-            """), {"loan_id": loan_id})
+            """),
+                {"loan_id": loan_id},
+            )
 
         return {
             "message": "Loan application deleted",
             "loan_id": loan_id,
-            "application_number": loan["application_number"]
+            "application_number": loan["application_number"],
         }
 
     except HTTPException:
@@ -2291,22 +2841,25 @@ def _apply_delete_loan(
         logger.exception("Unable to delete loan application %s", loan_id)
         raise HTTPException(
             status_code=409,
-            detail="This application cannot be deleted because it is referenced by another record. No data was changed."
-        )
+            detail="This application cannot be deleted because it is referenced by another record. "
+            "No data was changed.",
+        ) from None
 
 
 # ============================================================
 # UPDATE LOAN STATUS
 # ============================================================
 
+
 @app.patch("/api/loans/{loan_id}/status")
 def update_status(
     loan_id: int,
     payload: StatusUpdate,
-    user=Depends(require_roles(
-        "ADMIN", "LOAN_OFFICER",
-        permission=[("loans", "approve"), ("loans", "disburse"), ("loans", "edit")]
-    ))
+    user=Depends(
+        require_roles(
+            "ADMIN", "LOAN_OFFICER", permission=[("loans", "approve"), ("loans", "disburse"), ("loans", "edit")]
+        )
+    ),
 ):
     new_status = payload.loan_status.upper()
     if new_status not in loan_policy.AUTHORITY:
@@ -2323,39 +2876,59 @@ def update_status(
             loan = get_loan(connection, loan_id, lock=True)
             if payload.expected_updated_at and payload.expected_updated_at != loan["updated_at"]:
                 raise HTTPException(
-                    status_code=409,
-                    detail="This application changed after you opened it. Review the latest details."
+                    status_code=409, detail="This application changed after you opened it. Review the latest details."
                 )
             # Shares the submission locks so a change cannot be queued mid-decision.
             for action in ("LOAN_EDIT", "LOAN_DELETE"):
-                connection.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
-                                   {"key": f"approval:{action}:{loan_id}"})
+                connection.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:key))"), {"key": f"approval:{action}:{loan_id}"}
+                )
             events = loan_events(connection, loan)
-            reject_if(loan_policy.blocked_reason(
-                new_status, loan, events, user, bool(pending_loan_change(connection, loan_id))
-            ))
+            reject_if(
+                loan_policy.blocked_reason(
+                    new_status, loan, events, user, bool(pending_loan_change(connection, loan_id))
+                )
+            )
 
-            detail = {"amount": loan["loan_amount"], "reason_code": payload.reason_code if codes else None,
-                      "comment": payload.comment}
+            detail = {
+                "amount": loan["loan_amount"],
+                "reason_code": payload.reason_code if codes else None,
+                "comment": payload.comment,
+            }
             if new_status == "APPROVED":
                 required = loan_policy.approvals_required(loan["loan_amount"])
                 if len(loan_policy.current_approvals(events)) + 1 < required:
-                    add_loan_event(connection, loan_id, loan["application_number"],
-                                   "FIRST_APPROVAL", user, **detail)
-                    return {"message": "First approval recorded. A second approver must complete it.",
-                            "loan_id": loan_id, "status": loan["loan_status"]}
+                    add_loan_event(connection, loan_id, loan["application_number"], "FIRST_APPROVAL", user, **detail)
+                    return {
+                        "message": "First approval recorded. A second approver must complete it.",
+                        "loan_id": loan_id,
+                        "status": loan["loan_status"],
+                    }
 
-            connection.execute(text("""
+            connection.execute(
+                text("""
                 UPDATE loan_applications SET loan_status = :status, updated_at = NOW()
                 WHERE loan_id = :loan_id
-            """), {"status": new_status, "loan_id": loan_id})
-            connection.execute(text("""
+            """),
+                {"status": new_status, "loan_id": loan_id},
+            )
+            connection.execute(
+                text("""
                 INSERT INTO loan_status_history (loan_id, old_status, new_status, changed_by)
                 VALUES (:loan_id, :old, :new, :by)
-            """), {"loan_id": loan_id, "old": loan["loan_status"], "new": new_status,
-                   "by": user["username"]})
-            add_loan_event(connection, loan_id, loan["application_number"], "STATUS_CHANGE", user,
-                           old_status=loan["loan_status"], new_status=new_status, **detail)
+            """),
+                {"loan_id": loan_id, "old": loan["loan_status"], "new": new_status, "by": user["username"]},
+            )
+            add_loan_event(
+                connection,
+                loan_id,
+                loan["application_number"],
+                "STATUS_CHANGE",
+                user,
+                old_status=loan["loan_status"],
+                new_status=new_status,
+                **detail,
+            )
 
         return {"message": "Loan status updated", "loan_id": loan_id, "status": new_status}
 
@@ -2363,18 +2936,17 @@ def update_status(
         raise
     except Exception:
         logger.exception("Unable to update loan status")
-        raise HTTPException(status_code=500, detail="Unable to update loan status")
+        raise HTTPException(status_code=500, detail="Unable to update loan status") from None
 
 
 # ============================================================
 # OLAP DASHBOARD SUMMARY
 # ============================================================
 
+
 @app.get("/api/analytics/summary")
 def analytics_summary(
-    days: int = 0,
-    product: str = "",
-    user=Depends(require_roles("ADMIN", "ANALYST", permission=("analytics", "view")))
+    days: int = 0, product: str = "", user=Depends(require_roles("ADMIN", "ANALYST", permission=("analytics", "view")))
 ):
     if days not in portfolio_analytics.PERIODS:
         raise HTTPException(status_code=400, detail="Invalid period")
@@ -2388,8 +2960,8 @@ def analytics_summary(
         logger.exception("Warehouse analytics query failed")
         raise HTTPException(
             status_code=503,
-            detail="Analytics is unavailable. Try again, or ask an administrator to update reporting data."
-        )
+            detail="Analytics is unavailable. Try again, or ask an administrator to update reporting data.",
+        ) from None
     finally:
         if client is not None:
             client.close()
@@ -2404,61 +2976,54 @@ ETL_ALREADY_RUNNING = 75  # Exit code used by etl/run_etl.py
 
 @app.post("/api/etl/run")
 def run_etl(user=Depends(require_roles("ADMIN"))):
-
     try:
         process = subprocess.run(
-            [
-                sys.executable,
-                str(Path(__file__).resolve().parent / "etl" / "run_etl.py")
-            ],
+            [sys.executable, str(Path(__file__).resolve().parent / "etl" / "run_etl.py")],
             capture_output=True,
             text=True,
-            timeout=180
+            timeout=180,
         )
 
         if process.returncode == ETL_ALREADY_RUNNING:
             raise HTTPException(status_code=409, detail="Another ETL run is already in progress")
 
         if process.returncode != 0:
-            logger.error("ETL failed (exit %s)\nstdout:\n%s\nstderr:\n%s",
-                         process.returncode, process.stdout[-4000:], process.stderr[-4000:])
+            logger.error(
+                "ETL failed (exit %s)\nstdout:\n%s\nstderr:\n%s",
+                process.returncode,
+                process.stdout[-4000:],
+                process.stderr[-4000:],
+            )
             raise HTTPException(
-                status_code=500,
-                detail="ETL execution failed; inspect application logs for diagnostic details"
+                status_code=500, detail="ETL execution failed; inspect application logs for diagnostic details"
             )
 
-        return {
-            "message": "ETL completed successfully",
-            "output": process.stdout[-2500:]
-        }
+        return {"message": "ETL completed successfully", "output": process.stdout[-2500:]}
 
     except subprocess.TimeoutExpired:
-        raise HTTPException(
-            status_code=504,
-            detail="ETL execution exceeded 180 seconds"
-        )
+        raise HTTPException(status_code=504, detail="ETL execution exceeded 180 seconds") from None
 
     except HTTPException:
         raise
 
-    except Exception as exc:
+    except Exception:
         logger.exception("ETL execution failed")
-        raise HTTPException(status_code=500, detail="ETL execution failed; inspect application logs")
+        raise HTTPException(status_code=500, detail="ETL execution failed; inspect application logs") from None
 
 
 # ============================================================
 # CDC CONTROL ROOM
 # ============================================================
 # Event payloads contain customer data, so only administrators see every table.
-# Training users see the pipeline status and the playground table.
+# Demo users see the pipeline status and the demo table.
 
 CDC_USER = require_roles("ADMIN", "DEMO")
 
 
-class PlaygroundRecord(BaseModel):
+class DemoRecord(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
-    student_name: str = Field(min_length=1, max_length=120)
+    name: str = Field(min_length=1, max_length=120)
     city: str = Field(min_length=1, max_length=100)
     status: str = Field(pattern=r"^(NEW|IN_PROGRESS|COMPLETED)$")
 
@@ -2474,7 +3039,7 @@ def query_events(function, *args, **kwargs):
         return function(client, *args, **kwargs)
     except Exception:
         logger.exception("CDC event query failed")
-        raise HTTPException(status_code=503, detail="Captured events are unavailable right now")
+        raise HTTPException(status_code=503, detail="Captured events are unavailable right now") from None
     finally:
         if client is not None:
             client.close()
@@ -2498,8 +3063,14 @@ def cdc_events(table: str = "", operation: str = "", search: str = "", offset: i
         raise HTTPException(status_code=400, detail="Unknown table")
     if operation and operation not in ("c", "u", "d", "r", "tombstone"):
         raise HTTPException(status_code=400, detail="Unknown operation")
-    return query_events(cdc_monitor.list_events, demo_only(user), table, operation, search.strip()[:100],
-                        offset=max(0, min(offset, 100000)))
+    return query_events(
+        cdc_monitor.list_events,
+        demo_only(user),
+        table,
+        operation,
+        search.strip()[:100],
+        offset=max(0, min(offset, 100000)),
+    )
 
 
 @app.get("/api/cdc/events/{table}/{partition}/{offset}")
@@ -2520,52 +3091,52 @@ def cdc_restart(user=Depends(require_roles("SUPERADMIN"))):
         cdc_monitor.restart_failed()
     except Exception:
         logger.exception("Connector restart failed")
-        raise HTTPException(status_code=502, detail="Kafka Connect did not accept the restart")
+        raise HTTPException(status_code=502, detail="Kafka Connect did not accept the restart") from None
     return {"message": "Restart requested"}
 
 
-def playground(function, *args):
+def demo_call(function, *args):
     try:
         return function(*args)
-    except cdc_monitor.PlaygroundError as exc:
-        raise HTTPException(status_code=503, detail=str(exc))
+    except cdc_monitor.DemoError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception:
-        logger.exception("CDC playground request failed")
-        raise HTTPException(status_code=503, detail="The playground database is unavailable")
+        logger.exception("CDC live demo request failed")
+        raise HTTPException(status_code=503, detail="The live demo table is unavailable") from None
 
 
-def playground_change(action, operation, demo_id=None, values=None):
-    started = datetime.now(timezone.utc)
-    changed = playground(cdc_monitor.playground_write, action, demo_id, values)
+def demo_change(action, operation, demo_id=None, values=None):
+    started = datetime.now(UTC)
+    changed = demo_call(cdc_monitor.demo_write, action, demo_id, values)
     if changed is None:
         raise HTTPException(status_code=404, detail="Record not found")
     return {"demo_id": changed, "operation": operation, "at": started}
 
 
-@app.get("/api/cdc/playground")
-def cdc_playground_rows(user=Depends(CDC_USER)):
-    return playground(cdc_monitor.playground_rows)
+@app.get("/api/cdc/demo")
+def cdc_demo_rows(user=Depends(CDC_USER)):
+    return demo_call(cdc_monitor.demo_rows)
 
 
-@app.post("/api/cdc/playground", status_code=201)
-def cdc_playground_insert(payload: PlaygroundRecord, user=Depends(CDC_USER)):
-    return playground_change("insert", "c", values=payload.model_dump())
+@app.post("/api/cdc/demo", status_code=201)
+def cdc_demo_insert(payload: DemoRecord, user=Depends(CDC_USER)):
+    return demo_change("insert", "c", values=payload.model_dump())
 
 
-@app.put("/api/cdc/playground/{demo_id}")
-def cdc_playground_update(demo_id: int, payload: PlaygroundRecord, user=Depends(CDC_USER)):
-    return playground_change("update", "u", demo_id, payload.model_dump())
+@app.put("/api/cdc/demo/{demo_id}")
+def cdc_demo_update(demo_id: int, payload: DemoRecord, user=Depends(CDC_USER)):
+    return demo_change("update", "u", demo_id, payload.model_dump())
 
 
-@app.delete("/api/cdc/playground/{demo_id}")
-def cdc_playground_delete(demo_id: int, user=Depends(CDC_USER)):
-    return playground_change("delete", "d", demo_id)
+@app.delete("/api/cdc/demo/{demo_id}")
+def cdc_demo_delete(demo_id: int, user=Depends(CDC_USER)):
+    return demo_change("delete", "d", demo_id)
 
 
-@app.get("/api/cdc/playground/{demo_id}/trace")
-def cdc_playground_trace(demo_id: int, since: datetime, operation: str, user=Depends(CDC_USER)):
+@app.get("/api/cdc/demo/{demo_id}/trace")
+def cdc_demo_trace(demo_id: int, since: datetime, operation: str, user=Depends(CDC_USER)):
     if operation not in ("c", "u", "d"):
         raise HTTPException(status_code=400, detail="Unknown operation")
     if since.tzinfo is None:
-        since = since.replace(tzinfo=timezone.utc)
+        since = since.replace(tzinfo=UTC)
     return query_events(cdc_monitor.trace, demo_id, since, operation) or {"landed_at": None}

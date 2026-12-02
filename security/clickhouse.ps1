@@ -2,7 +2,7 @@
 # and checks that nothing is left on the unencrypted disk. Safe to run again.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\security\clickhouse.ps1
-param([string]$Container = 'week7-clickhouse', [string]$Database = 'loan_dw')
+param([string]$Container = 'dlp-clickhouse', [string]$Database = 'loan_dw')
 
 function Get-Ch([string]$Sql) {
     $out = $Sql | docker exec -i $Container sh -c 'clickhouse-client --user "$CLICKHOUSE_USER" --password "$CLICKHOUSE_PASSWORD" --format TSV' 2>&1 | ForEach-Object { "$_" }

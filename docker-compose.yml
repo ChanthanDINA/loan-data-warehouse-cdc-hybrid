@@ -1,19 +1,21 @@
-# Digital lending platform
-# FastAPI + PostgreSQL OLTP + Python ETL + ClickHouse OLAP + Debezium/Kafka CDC
+# Digital Loan Portal (DLP)
+# Portal (FastAPI), ETL, ClickHouse warehouse, Debezium/Kafka CDC.
 #
-# PostgreSQL is an existing shared container (postgres-lab).
-# This Compose project intentionally does NOT create another PostgreSQL service.
+# PostgreSQL runs as its own cluster (database/cluster, docs/POSTGRES-CLUSTER.md)
+# and is reached on the network dlp-database under the name "postgres".
 #
 # Every connection is encrypted with certificates from security/init.ps1
 # (docs/ENCRYPTION.md). Run it once before the first start.
+
+name: dlp
 
 services:
   # ---------------------------------------------------------------------------
   # ClickHouse: analytical data warehouse (OLAP)
   # ---------------------------------------------------------------------------
   clickhouse:
-    image: clickhouse/clickhouse-server:latest
-    container_name: week7-clickhouse
+    image: clickhouse/clickhouse-server:26.11.2.4
+    container_name: dlp-clickhouse
     restart: unless-stopped
     environment:
       CLICKHOUSE_DB: ${CLICKHOUSE_DATABASE:-loan_dw}
@@ -50,14 +52,14 @@ services:
       retries: 30
       start_period: 10s
     networks:
-      - app_network
+      - app
 
   # ---------------------------------------------------------------------------
   # Apache Kafka (single-node KRaft for local development)
   # ---------------------------------------------------------------------------
   kafka:
     image: apache/kafka:3.9.1
-    container_name: week7-kafka
+    container_name: dlp-kafka
     restart: unless-stopped
     environment:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
@@ -88,26 +90,26 @@ services:
       - "${BIND_ADDRESS:-127.0.0.1}:29092:29092"
     volumes:
       - kafka_data:/var/lib/kafka/data
-      - ./cdc/kafka:/opt/loan-cdc-scripts:ro
-      - ./security/kafka:/opt/loan-cdc-tls:ro
+      - ./cdc/kafka:/opt/dlp/kafka-scripts:ro
+      - ./security/kafka:/opt/dlp/kafka-tls:ro
       - ./security/certs/kafka.p12:/etc/kafka/secrets/kafka.p12:ro
       - ./security/certs/kafka.pass:/etc/kafka/secrets/kafka.pass:ro
       - ./security/certs/ca.crt:/etc/kafka/secrets/ca.crt:ro
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 --command-config /opt/loan-cdc-tls/client-ssl.properties >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 --command-config /opt/dlp/kafka-tls/client-ssl.properties >/dev/null 2>&1"]
       interval: 10s
       timeout: 10s
       retries: 20
       start_period: 20s
     networks:
-      - app_network
+      - app
 
   # ---------------------------------------------------------------------------
   # Debezium Kafka Connect worker (PostgreSQL source connector plugin included)
   # ---------------------------------------------------------------------------
   connect:
     image: quay.io/debezium/connect:3.2.4.Final
-    container_name: week7-kafka-connect
+    container_name: dlp-kafka-connect
     restart: unless-stopped
     depends_on:
       kafka:
@@ -150,15 +152,15 @@ services:
       retries: 30
       start_period: 40s
     networks:
-      - app_network
-      - postgres_shared
+      - app
+      - database
 
   # ---------------------------------------------------------------------------
   # Kafka UI
   # ---------------------------------------------------------------------------
   kafka-ui:
     image: provectuslabs/kafka-ui:v0.7.2
-    container_name: week7-kafka-ui
+    container_name: dlp-kafka-ui
     restart: unless-stopped
     depends_on:
       kafka:
@@ -166,7 +168,7 @@ services:
       connect:
         condition: service_healthy
     environment:
-      KAFKA_CLUSTERS_0_NAME: loan-cdc
+      KAFKA_CLUSTERS_0_NAME: dlp
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
       KAFKA_CLUSTERS_0_PROPERTIES_SECURITY_PROTOCOL: SSL
       KAFKA_CLUSTERS_0_PROPERTIES_SSL_TRUSTSTORE_TYPE: PEM
@@ -178,15 +180,15 @@ services:
     volumes:
       - ./security/certs/ca.crt:/tls/ca.crt:ro
     networks:
-      - app_network
+      - app
 
   # ---------------------------------------------------------------------------
   # Mailpit: local SMTP server for Forgot Password email testing
   # No external mailbox, SMTP account, or domain required.
   # ---------------------------------------------------------------------------
   mailpit:
-    image: axllent/mailpit:latest
-    container_name: week7-mailpit
+    image: axllent/mailpit:v1.34.0
+    container_name: dlp-mail
     restart: unless-stopped
     environment:
       # Email is accepted only after STARTTLS; the inbox is served over HTTPS.
@@ -202,17 +204,20 @@ services:
       - ./security/certs/mailpit.crt:/tls/mailpit.crt:ro
       - ./security/certs/mailpit.key:/tls/mailpit.key:ro
     networks:
-      - app_network
+      - app
 
   # ---------------------------------------------------------------------------
   # Kafka -> ClickHouse raw CDC landing consumer
   # Python remains the warehouse transformation/reconciliation layer.
   # ---------------------------------------------------------------------------
   cdc-consumer:
+    image: dlp/cdc-consumer:${DLP_VERSION:-1.0.0}
     build:
       context: .
       dockerfile: cdc/consumer/Dockerfile
-    container_name: week7-cdc-consumer
+      args:
+        VERSION: ${DLP_VERSION:-1.0.0}
+    container_name: dlp-cdc-consumer
     restart: unless-stopped
     env_file:
       - .env
@@ -238,21 +243,23 @@ services:
     volumes:
       - ./security/certs/ca.crt:/tls/ca.crt:ro
     networks:
-      - app_network
+      - app
 
   # ---------------------------------------------------------------------------
   # FastAPI: digital loan application and ETL orchestration API
   # ---------------------------------------------------------------------------
-  app:
+  portal:
+    image: dlp/portal:${DLP_VERSION:-1.0.0}
     build:
       context: .
       dockerfile: app/Dockerfile
-    container_name: week7-loan-app
+      args:
+        VERSION: ${DLP_VERSION:-1.0.0}
+    container_name: dlp-portal
     restart: unless-stopped
     env_file:
       - .env
     environment:
-      # Service discovery: postgres-lab is attached to postgres-db_default.
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in .env}
       PG_DSN: ${PG_DSN:?Set PG_DSN in .env}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in .env}
@@ -289,7 +296,7 @@ services:
       KAFKA_SECURITY_PROTOCOL: SSL
       KAFKA_SSL_CA_FILE: /tls/ca.crt
       DEBEZIUM_CONNECT_URL: http://connect:8083
-      DEMO_PG_HOST: postgres-lab
+      DEMO_PG_HOST: postgres
       DEMO_PG_DATABASE: loan_oltp
       DEMO_PG_USER: ${DEMO_PG_USER:-loan_demo_app}
       DEMO_PG_PASSWORD: ${DEMO_PG_PASSWORD:-}
@@ -326,27 +333,26 @@ services:
       retries: 5
       start_period: 20s
     networks:
-      - app_network
-      - postgres_shared
+      - app
+      - database
 
 # -----------------------------------------------------------------------------
 # Persistent storage
-# Keep existing volume names to preserve current ClickHouse and Kafka data.
 # -----------------------------------------------------------------------------
 volumes:
   clickhouse_data:
-    name: week7-clickhouse-data
+    name: dlp-clickhouse-data
   kafka_data:
-    # Holds the live topics and Kafka Connect offsets. Renaming it would start
-    # an empty broker.
-    name: loan-cdc-kafka-data
+    # Topics and Kafka Connect offsets. A different name starts an empty broker.
+    name: dlp-kafka-data
 
 # -----------------------------------------------------------------------------
 # Docker networks
 # -----------------------------------------------------------------------------
 networks:
-  app_network:
-    name: week7-loan-warehouse_default
-  postgres_shared:
+  app:
+    name: dlp-app
+  database:
+    # Created by the PostgreSQL cluster (postgres-cluster/compose.yaml).
     external: true
-    name: postgres-db_default
+    name: dlp-database

@@ -3,7 +3,8 @@
 # the .env file beside compose.yaml. Managed by cluster.ps1: do not edit the
 # volume names in that .env by hand.
 #
-# The primary is always the container postgres-lab on port 5432, so no
+# The primary is always the container dlp-postgres-primary (network names postgres
+# and postgres-lab) on port 5432, so no
 # application changes after a failover: only the volume behind it does.
 # Volumes are external, so a wrong name is an error and never an empty server.
 
@@ -15,6 +16,8 @@ x-standby: &standby
   pull_policy: never
   stop_grace_period: 60s
   scale: ${STANDBY_COUNT:-0}
+  # Standbys are read only and reachable on the database network only.
+  networks: [database]
   # Refuses to start on anything but a standby copy, so there is never a second primary.
   entrypoint:
     - /bin/sh
@@ -41,7 +44,7 @@ services:
 
   standby1:
     <<: *standby
-    container_name: ${STANDBY1_NAME:-postgres-standby1}
+    container_name: ${STANDBY1_NAME:-dlp-postgres-standby1}
     ports:
       - "127.0.0.1:${STANDBY1_PORT:-5433}:5432"
     volumes:
@@ -49,7 +52,7 @@ services:
 
   standby2:
     <<: *standby
-    container_name: ${STANDBY2_NAME:-postgres-standby2}
+    container_name: ${STANDBY2_NAME:-dlp-postgres-standby2}
     ports:
       - "127.0.0.1:${STANDBY2_PORT:-5434}:5432"
     volumes:

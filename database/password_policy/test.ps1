@@ -4,8 +4,8 @@
 # Uses one temporary account, removed at the end. Real accounts are only read.
 # Exit code: 0 when every test passes, 1 otherwise.
 param(
-    [string]$Container = 'postgres-lab',
-    [string]$Network = 'postgres-db_default',
+    [string]$Container = 'dlp-postgres-primary',
+    [string]$Network = 'dlp-database',
     [string]$ClientImage = 'postgres:17',
     [switch]$SkipServices,
     [switch]$WaitForRelease

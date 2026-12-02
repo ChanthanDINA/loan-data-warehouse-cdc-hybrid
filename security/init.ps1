@@ -6,7 +6,7 @@
 param(
     [switch]$Renew,
     [string]$EnvFile = (Join-Path $PSScriptRoot '..\.env'),
-    [string]$Image = 'postgres-lab-policy:17',
+    [string]$Image = 'dlp-postgres:17',
     # Extra names for the portal certificate, for example the computer's address on the network.
     [string[]]$PortalNames = @(),
     # Extra names for the PostgreSQL certificate (test servers).
@@ -27,11 +27,11 @@ if ($LASTEXITCODE -ne 0) { Stop-WithError "Image $Image is missing and could not
 # ---------- certificates ----------
 $lan = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -notmatch '^(127|169\.254)\.' -and $_.PrefixOrigin -ne 'WellKnown' } | ForEach-Object { $_.IPAddress })
 $services = [ordered]@{
-    postgres   = @('postgres-lab', 'postgres', 'postgres-standby1', 'postgres-standby2', 'localhost', '127.0.0.1') + $PostgresNames
-    clickhouse = @('clickhouse', 'week7-clickhouse', 'localhost', '127.0.0.1')
-    kafka      = @('kafka', 'week7-kafka', 'localhost', '127.0.0.1')
-    mailpit    = @('mailpit', 'week7-mailpit', 'localhost', '127.0.0.1')
-    portal     = @('localhost', '127.0.0.1', 'app', 'week7-loan-app', $env:COMPUTERNAME.ToLower()) + $lan + $PortalNames
+    postgres   = @('postgres', 'postgres-lab', 'dlp-postgres-primary', 'dlp-postgres-standby1', 'dlp-postgres-standby2', 'localhost', '127.0.0.1') + $PostgresNames
+    clickhouse = @('clickhouse', 'dlp-clickhouse', 'localhost', '127.0.0.1')
+    kafka      = @('kafka', 'dlp-kafka', 'localhost', '127.0.0.1')
+    mailpit    = @('mailpit', 'dlp-mail', 'localhost', '127.0.0.1')
+    portal     = @('localhost', '127.0.0.1', 'portal', 'dlp-portal', $env:COMPUTERNAME.ToLower()) + $lan + $PortalNames
 }
 $script = @'
 set -eu

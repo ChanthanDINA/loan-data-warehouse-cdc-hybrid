@@ -219,7 +219,7 @@
                                                 </button>
                                                 <span class="form-note">
                                                     <i class="bi bi-shield-check me-1"></i>
-                                                    Training environment · No real credit decision is issued
+                                                    Demo environment · No real credit decision is issued
                                                 </span>
                                             </div>
                                         </div>
@@ -341,7 +341,7 @@
                         <ul class="nav nav-tabs admin-tabs mb-4" role="tablist">
                             <li class="nav-item" role="presentation"><button class="nav-link active" id="cdc-overview-tab" data-bs-toggle="tab" data-bs-target="#cdc-overview-panel" type="button" role="tab" aria-controls="cdc-overview-panel" aria-selected="true">Activity</button></li>
                             <li class="nav-item" role="presentation"><button class="nav-link" id="cdc-events-tab" data-bs-toggle="tab" data-bs-target="#cdc-events-panel" type="button" role="tab" aria-controls="cdc-events-panel" aria-selected="false">Events</button></li>
-                            <li class="nav-item" role="presentation"><button class="nav-link" id="cdc-playground-tab" data-bs-toggle="tab" data-bs-target="#cdc-playground-panel" type="button" role="tab" aria-controls="cdc-playground-panel" aria-selected="false">Playground</button></li>
+                            <li class="nav-item" role="presentation"><button class="nav-link" id="cdc-demo-tab" data-bs-toggle="tab" data-bs-target="#cdc-demo-panel" type="button" role="tab" aria-controls="cdc-demo-panel" aria-selected="false">Live demo</button></li>
                         </ul>
                         <div class="tab-content">
                             <div class="tab-pane fade show active" id="cdc-overview-panel" role="tabpanel" aria-labelledby="cdc-overview-tab" tabindex="0">
@@ -361,7 +361,7 @@
                                 <div class="card info-card">
                                     <div class="ui-toolbar mb-3">
                                         <input class="form-control" type="search" id="cdcEventSearch" maxlength="100" placeholder="Search record or value" aria-label="Search events">
-                                        <select class="form-select" id="cdcEventTable" aria-label="Table" data-cdc-admin><option value="">All tables</option><option value="customers">Customers</option><option value="loan_products">Loan products</option><option value="loan_applications">Loan applications</option><option value="loan_status_history">Status history</option><option value="cdc_demo_events">Playground</option></select>
+                                        <select class="form-select" id="cdcEventTable" aria-label="Table" data-cdc-admin><option value="">All tables</option><option value="customers">Customers</option><option value="loan_products">Loan products</option><option value="loan_applications">Loan applications</option><option value="loan_status_history">Status history</option><option value="cdc_demo_events">Live demo</option></select>
                                         <select class="form-select" id="cdcEventOperation" aria-label="Change"><option value="">All changes</option><option value="c">Insert</option><option value="u">Update</option><option value="d">Delete</option><option value="r">Snapshot</option><option value="tombstone">Tombstone</option></select>
                                         <button type="button" class="btn btn-outline-primary" onclick="loadCdcEvents()"><i class="bi bi-arrow-clockwise me-1"></i>Refresh</button>
                                     </div>
@@ -369,11 +369,11 @@
                                     <div class="adm-more"><button type="button" class="btn btn-sm btn-outline-secondary" id="cdcEventsMore" hidden>Show more</button></div>
                                 </div>
                             </div>
-                            <div class="tab-pane fade" id="cdc-playground-panel" role="tabpanel" aria-labelledby="cdc-playground-tab" tabindex="0">
+                            <div class="tab-pane fade" id="cdc-demo-panel" role="tabpanel" aria-labelledby="cdc-demo-tab" tabindex="0">
                                 <div id="cdcTrace" aria-live="polite"></div>
                                 <div class="card info-card">
                                     <div class="panel-head flex-wrap">
-                                        <div><h2 class="section-title">Training records</h2><div class="section-subtitle">Change a record and watch it travel to the warehouse. Customer and loan data are not affected.</div></div>
+                                        <div><h2 class="section-title">Live demo</h2><div class="section-subtitle">Change a record and watch it travel to the warehouse. Customer and loan data are not affected.</div></div>
                                         <button type="button" class="btn btn-primary" onclick="editCdcRow()"><i class="bi bi-plus-lg me-1"></i>Insert record</button>
                                     </div>
                                     <div class="table-responsive"><table class="table align-middle adm-table"><thead><tr><th>ID</th><th>Name</th><th>City</th><th>Status</th><th>Updated</th><th><span class="visually-hidden">Actions</span></th></tr></thead><tbody id="cdcDemoRows"></tbody></table></div>

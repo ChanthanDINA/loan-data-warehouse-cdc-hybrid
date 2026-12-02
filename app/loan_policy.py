@@ -47,11 +47,13 @@ REASON_CODES = {
 # Built-in business roles, seeded with fixed permissions.
 BUSINESS_ROLES = {
     "CREDIT_MANAGER": (
-        "Credit Manager", "Independent credit decision",
+        "Credit Manager",
+        "Independent credit decision",
         {"loans": ["view", "approve"], "products": ["view"], "analytics": ["view"]},
     ),
     "LOAN_OPERATIONS": (
-        "Loan Operations", "Disbursement of approved loans",
+        "Loan Operations",
+        "Disbursement of approved loans",
         {"loans": ["view", "disburse"], "products": ["view"]},
     ),
 }
@@ -102,8 +104,10 @@ def blocked_reason(new_status, loan, events, user, change_pending=False):
         if any(_same_person(e, user) for e in current_approvals(events)):
             return "You gave the first approval. A second person must complete it."
     if new_status == "DISBURSED":
-        if any((e["event_type"] == "FIRST_APPROVAL" or e["new_status"] == "APPROVED")
-               and _same_person(e, user) for e in events):
+        if any(
+            (e["event_type"] == "FIRST_APPROVAL" or e["new_status"] == "APPROVED") and _same_person(e, user)
+            for e in events
+        ):
             return "You approved this application. A different person must disburse it."
     return None
 
@@ -118,7 +122,6 @@ def delete_blocked_reason(loan, events):
     """Decided credit records are retained."""
     if loan["loan_status"] not in ("PENDING", "CANCELLED"):
         return f"{loan['loan_status'].title()} applications must be retained and cannot be deleted."
-    if any(e["event_type"] == "FIRST_APPROVAL" or e["new_status"] in ("APPROVED", "REJECTED")
-           for e in events):
+    if any(e["event_type"] == "FIRST_APPROVAL" or e["new_status"] in ("APPROVED", "REJECTED") for e in events):
         return "A credit decision was recorded. Cancel the application instead of deleting it."
     return None

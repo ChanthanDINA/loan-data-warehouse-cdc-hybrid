@@ -137,4 +137,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\security\postgres.ps1   # 
 | Other project: `no pg_hba.conf entry ... no encryption` | It connects with `sslmode=disable` | Set `sslmode=require` in that project |
 | DBeaver cannot connect | SSL not enabled in the connection | Step 6 of the setup |
 | Backup: `permission denied for sequence` | `postgres.ps1` not run yet | Run it |
-| Kafka tools: `Connection ... disconnected` | Plain-text client | Add `--command-config /opt/loan-cdc-tls/client-ssl.properties` |
+| Kafka tools: `Connection ... disconnected` | Plain-text client | Add `--command-config /opt/dlp/kafka-tls/client-ssl.properties` |

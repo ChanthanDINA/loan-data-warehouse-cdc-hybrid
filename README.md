@@ -1,8 +1,8 @@
-# Digital Loan Portal and Data Warehouse
+# Digital Loan Portal (DLP)
 
-A training platform for digital lending: a web portal where bank staff process loan applications under maker-checker controls, a PostgreSQL database protected by a three-node cluster, an analytical warehouse in ClickHouse, and real-time change data capture (CDC) with Debezium and Kafka.
+Loan origination for banks and microfinance institutions. Staff capture, review, approve and disburse loan applications under maker-checker controls; every change flows in real time into an analytical warehouse for portfolio reporting. The data layer is built for resilience and confidentiality: a three-node PostgreSQL cluster with automatic failover, encryption in transit and at rest, and append-only audit trails.
 
-> Use synthetic customer data only. This project is for training and demonstration, not production banking.
+**Version 1.0.0** (`VERSION`). The demo environment runs with synthetic customer data; see [docs/DEMO.md](docs/DEMO.md) for a guided walkthrough.
 
 ## Contents
 
@@ -17,6 +17,7 @@ A training platform for digital lending: a web portal where bank staff process l
 - [Security](#security)
 - [Project structure](#project-structure)
 - [Documentation](#documentation)
+- [Development](#development)
 - [Troubleshooting](#troubleshooting)
 
 ## Features
@@ -47,20 +48,20 @@ A training platform for digital lending: a web portal where bank staff process l
 ```text
                          Browser
                             |
-                  Loan portal and API (FastAPI, :8000)
+                  Loan portal and API (FastAPI, HTTPS :8443)
                             |
          +------------------+------------------------------+
          |                                                 |
    PostgreSQL cluster (OLTP)                        ClickHouse (warehouse)
-   postgres-lab       primary   :5432                 dim_*, fact_*  <--- Python ETL
-   postgres-standby1  standby   :5433                 cdc_events     <--- CDC consumer
-   postgres-standby2  standby   :5434                                       ^
+   dlp-postgres-primary   primary :5432                 dim_*, fact_*  <--- Python ETL
+   dlp-postgres-standby1  standby :5433                 cdc_events     <--- CDC consumer
+   dlp-postgres-standby2  standby :5434                                       ^
          |                                                                  |
          +--> Debezium (Kafka Connect) --> Kafka --------------------------+
 ```
 
 - The ETL owns the warehouse dimensions and facts. CDC lands raw events only, so never point a second writer at `dim_*` or `fact_*`.
-- Applications always connect to `postgres-lab`. After a failover a standby takes that name, so no application changes.
+- Applications connect to the network name `postgres`, which always belongs to the primary. After a failover a standby takes over the container `dlp-postgres-primary`, so no application changes. Existing clients such as Airflow keep using the older name `postgres-lab`.
 - A commit is confirmed only after a standby has also written it to disk.
 
 ## Technology
@@ -75,17 +76,21 @@ A training platform for digital lending: a web portal where bank staff process l
 
 ## Services
 
-| Service | Address | Purpose |
-|---|---|---|
-| Loan portal | https://localhost:8443 | Portal and API; API reference at `/docs`. http://localhost:8000 redirects |
-| PostgreSQL primary | `localhost:5432` | Reads and writes; TLS required |
-| PostgreSQL standbys | `localhost:5433`, `localhost:5434` | Read only, same accounts; TLS required |
-| ClickHouse | https://localhost:8123 | Warehouse; HTTPS only |
-| Kafka Connect | http://localhost:8083 | Debezium connector API |
-| Kafka UI | http://localhost:8088 | Topics and messages |
-| Mailpit | https://localhost:8025 | Inbox for password reset emails |
+| Service | Container | Address | Purpose |
+|---|---|---|---|
+| Loan portal | `dlp-portal` | https://localhost:8443 | Portal and API; API reference at `/docs`. http://localhost:8000 redirects |
+| PostgreSQL primary | `dlp-postgres-primary` | `localhost:5432` | Reads and writes; TLS required |
+| PostgreSQL standbys | `dlp-postgres-standby1`, `-standby2` | `localhost:5433`, `localhost:5434` | Read only, same accounts; TLS required |
+| Warehouse | `dlp-clickhouse` | https://localhost:8123 | ClickHouse; HTTPS only |
+| Event streaming | `dlp-kafka` | `localhost:29092` | Kafka; TLS only |
+| CDC connector | `dlp-kafka-connect` | http://localhost:8083 | Debezium connector API |
+| CDC consumer | `dlp-cdc-consumer` | | Lands change events in the warehouse |
+| Kafka UI | `dlp-kafka-ui` | http://localhost:8088 | Topics and messages |
+| Mail | `dlp-mail` | https://localhost:8025 | Inbox for password reset emails (Mailpit) |
 
-Everything except the portal listens on this computer only. Certificates come from a local CA; trust it once as described in [docs/ENCRYPTION.md](docs/ENCRYPTION.md). PostgreSQL is managed separately, in `C:\DataEngineering\b. postgres-db`, because Airflow and other projects share it.
+Images: `dlp/portal` and `dlp/cdc-consumer` (built here, tagged with the version), `dlp-postgres:17` (PostgreSQL with the password policy extensions); third-party images are pinned to exact versions.
+
+Everything except the portal listens on this computer only. Certificates come from a local CA; trust it once as described in [docs/ENCRYPTION.md](docs/ENCRYPTION.md). The PostgreSQL cluster runs as its own Compose project (`dlp-postgres`) from `C:\DataEngineering\postgres-cluster`, with its Compose overlays in `database/`, because other systems such as Airflow share it.
 
 ## Getting started
 
@@ -116,7 +121,7 @@ docker compose down           # stop (never add -v: it deletes Kafka and ClickHo
 Rebuild one service after changing its code:
 
 ```powershell
-docker compose up -d --build --no-deps app
+docker compose up -d --build --no-deps portal
 docker compose up -d --build --no-deps cdc-consumer
 ```
 
@@ -154,7 +159,7 @@ Fixed rules: passwords of 14 or more characters with upper and lower case, a num
 | Credit Manager | Approve or reject others' applications |
 | Loan Operations | Disburse approved applications |
 | Analyst | View applications and analytics |
-| Training User | Practise submitting applications |
+| Demo User | Explores the portal and the CDC live demo with demo data |
 
 Procedures for staff are in [docs/SOP-LOAN-PROCESSING.md](docs/SOP-LOAN-PROCESSING.md).
 
@@ -162,10 +167,10 @@ Procedures for staff are in [docs/SOP-LOAN-PROCESSING.md](docs/SOP-LOAN-PROCESSI
 
 ```powershell
 # Update the warehouse (same as "Update reporting data" in the portal)
-docker compose exec app python etl/run_etl.py
+docker compose exec portal python etl/run_etl.py
 
 # Logs
-docker compose logs --tail 100 app
+docker compose logs --tail 100 portal
 docker compose logs --tail 100 cdc-consumer
 
 # CDC connector: connector and task should both be RUNNING
@@ -241,21 +246,36 @@ database/
 security/                  Keys, certificates, TLS and encryption scripts, encrypted backups
 etl/                       PostgreSQL to ClickHouse ETL
 warehouse/                 ClickHouse schemas and analytical queries
+tests/                     Unit tests (pytest)
 docs/                      Documentation
-docker-compose.yml         Portal, Kafka, Connect, ClickHouse, consumer, tools
+docker-compose.yml         Portal, Kafka, Connect, ClickHouse, consumer, tools (project "dlp")
+pyproject.toml             Lint, format and test settings
+VERSION                    Product version
+.github/workflows/ci.yml   Lint, tests and Compose validation on every push
 ```
 
 ## Documentation
 
 | Document | Contents |
 |---|---|
+| [Demo guide](docs/DEMO.md) | A 15-minute walkthrough of the product |
 | [Setup](docs/SETUP.md) | PostgreSQL, CDC and first start |
 | [PostgreSQL cluster](docs/POSTGRES-CLUSTER.md) | Primary and standbys, failover, automatic mode, tests |
 | [Encryption](docs/ENCRYPTION.md) | TLS, field and disk encryption, keys, encrypted backups |
 | [Password policy](docs/PASSWORD-POLICY.md) | Rules, operations, test and rotation scripts |
 | [Security](docs/SECURITY.md) | Accounts, roles, controls and known gaps |
 | [Loan processing SOP](docs/SOP-LOAN-PROCESSING.md) | Procedure for bank staff |
-| [Student lab](docs/STUDENT_LAB.md) | Classroom exercise |
+
+## Development
+
+```powershell
+pip install -r requirements-dev.txt
+ruff check .            # lint
+ruff format .           # format
+pytest -q               # unit tests
+```
+
+The same checks run in GitHub Actions on every push. Code style: Python formatted by Ruff (line length 120), PowerShell scripts with approved verbs and `Stop-WithError` on failure, configuration in `.env` files that are never committed.
 
 ## Troubleshooting
 
@@ -268,4 +288,4 @@ docker-compose.yml         Portal, Kafka, Connect, ClickHouse, consumer, tools
 | Account locked | 3 failed sign-ins | Wait 60 minutes, or a Superadmin unlocks it |
 | Password reset email missing | Local email only | Open Mailpit at https://localhost:8025 |
 | Browser warns about the certificate | Local CA not trusted | See [docs/ENCRYPTION.md](docs/ENCRYPTION.md), setup step 5 |
-| `No such image: postgres-lab-policy:17` | Docker images were cleaned up | `docker build -t postgres-lab-policy:17 database\password_policy` |
+| `No such image: dlp-postgres:17` | Docker images were cleaned up | `docker build -t dlp-postgres:17 database\password_policy` |

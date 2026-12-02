@@ -10,7 +10,7 @@ param(
     [string]$Into,
     [string]$Decrypt,
     [string]$KeyFile,
-    [string]$Container = 'postgres-lab'
+    [string]$Container = 'dlp-postgres-primary'
 )
 # Windows PowerShell leaves $PSScriptRoot empty in parameter defaults of this script.
 if (-not $KeyFile) { $KeyFile = Join-Path $PSScriptRoot 'certs\backup.key' }

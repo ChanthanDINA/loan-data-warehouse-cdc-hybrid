@@ -8,6 +8,7 @@ Stored form: "enc:v1:" + base64url(12-byte nonce + ciphertext + 16-byte tag).
 The field name is authenticated, so a value cannot be moved to another column.
 Values without the prefix are read as plain text (rows written before encryption).
 """
+
 import base64
 import hashlib
 import hmac
@@ -47,7 +48,7 @@ def encrypt(value, field: str):
 def decrypt(value, field: str):
     if value is None or not str(value).startswith(PREFIX):
         return value
-    data = str(value)[len(PREFIX):]
+    data = str(value)[len(PREFIX) :]
     raw = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
     return _cipher.decrypt(raw[:12], raw[12:], field.encode()).decode("utf-8")
 

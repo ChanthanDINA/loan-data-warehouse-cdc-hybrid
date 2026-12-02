@@ -1,14 +1,20 @@
 """Portfolio analytics queries (ClickHouse). Every figure uses the same filtered set of loans."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 PERIODS = (0, 30, 90, 365)  # Days; 0 = all time
 CITY_LIMIT = 7
 TREND_MIN_DAYS = 14  # Keeps the trend readable when the portfolio is new
 
 # Upper bounds are inclusive. 50,000 is the dual-approval limit.
-SIZE_BANDS = (("≤5K", 5000), ("5–10K", 10000), ("10–25K", 25000),
-              ("25–50K", 50000), ("50–100K", 100000), (">100K", None))
+SIZE_BANDS = (
+    ("≤5K", 5000),
+    ("5–10K", 10000),
+    ("10–25K", 25000),
+    ("25–50K", 50000),
+    ("50–100K", 100000),
+    (">100K", None),
+)
 AGE_BANDS = (("Today", 0), ("1–2 d", 2), ("3–7 d", 7), ("8–14 d", 14), (">14 d", None))
 
 LOANS = """
@@ -24,8 +30,7 @@ LOANS = """
       AND ({product:String} = '' OR p.product_code = {product:String})
 """
 IN_PERIOD = "({days:UInt32} = 0 OR application_date > today() - {days:UInt32})"
-PREVIOUS_PERIOD = ("application_date > today() - 2 * {days:UInt32} "
-                   "AND application_date <= today() - {days:UInt32}")
+PREVIOUS_PERIOD = "application_date > today() - 2 * {days:UInt32} AND application_date <= today() - {days:UInt32}"
 
 
 def band_index(column, bands):
@@ -35,8 +40,10 @@ def band_index(column, bands):
 
 def fill_bands(rows, bands):
     found = {int(row[0]): (int(row[1]), float(row[2] or 0)) for row in rows}
-    return [{"label": label, "applications": found.get(i, (0, 0.0))[0], "amount": found.get(i, (0, 0.0))[1]}
-            for i, (label, _) in enumerate(bands)]
+    return [
+        {"label": label, "applications": found.get(i, (0, 0.0))[0], "amount": found.get(i, (0, 0.0))[1]}
+        for i, (label, _) in enumerate(bands)
+    ]
 
 
 def build_trend(rows, days, today):
@@ -60,8 +67,10 @@ def build_trend(rows, days, today):
         point[0] += int(count)
         point[1] += float(amount or 0)
         point[2] += float(approved or 0)
-    return unit, [{"period": str(key), "applications": v[0], "amount": v[1], "approved_amount": v[2]}
-                  for key, v in sorted(series.items())]
+    return unit, [
+        {"period": str(key), "applications": v[0], "amount": v[1], "approved_amount": v[2]}
+        for key, v in sorted(series.items())
+    ]
 
 
 def portfolio_summary(client, days: int, product: str):
@@ -83,10 +92,16 @@ def portfolio_summary(client, days: int, product: str):
         """)[0]
         count, decided = int(row[0]), int(row[3]) + int(row[7])
         return {
-            "total_applications": count, "total_requested": float(row[1] or 0),
-            "approved_amount": float(row[2] or 0), "approved_total": int(row[3]),
-            "pending": int(row[4]), "pending_amount": float(row[5] or 0), "approved": int(row[6]),
-            "rejected": int(row[7]), "disbursed": int(row[8]), "cancelled": int(row[9]),
+            "total_applications": count,
+            "total_requested": float(row[1] or 0),
+            "approved_amount": float(row[2] or 0),
+            "approved_total": int(row[3]),
+            "pending": int(row[4]),
+            "pending_amount": float(row[5] or 0),
+            "approved": int(row[6]),
+            "rejected": int(row[7]),
+            "disbursed": int(row[8]),
+            "cancelled": int(row[9]),
             "disbursed_amount": float(row[10] or 0),
             "average_amount": float(row[1] or 0) / count if count else None,
             "approval_rate": int(row[3]) / decided if decided else None,
@@ -99,7 +114,7 @@ def portfolio_summary(client, days: int, product: str):
         SELECT application_date, count(), sum(loan_amount), sumIf(loan_amount, is_approved)
         FROM {loans} GROUP BY application_date ORDER BY application_date
     """)
-    unit, trend = build_trend(daily, days, datetime.now(timezone.utc).date())
+    unit, trend = build_trend(daily, days, datetime.now(UTC).date())
 
     products = query(f"""
         SELECT product_name, count() AS applications, sum(loan_amount) AS amount,
@@ -115,13 +130,17 @@ def portfolio_summary(client, days: int, product: str):
     """)
     city_items = [{"label": row[0], "applications": int(row[1]), "amount": float(row[2] or 0)} for row in cities]
     if len(city_items) > CITY_LIMIT:
-        rest = city_items[CITY_LIMIT - 1:]
-        city_items = city_items[:CITY_LIMIT - 1] + [{
-            "label": f"Other ({len(rest)} cities)", "applications": sum(x["applications"] for x in rest),
-            "amount": sum(x["amount"] for x in rest)}]
+        rest = city_items[CITY_LIMIT - 1 :]
+        city_items = city_items[: CITY_LIMIT - 1] + [
+            {
+                "label": f"Other ({len(rest)} cities)",
+                "applications": sum(x["applications"] for x in rest),
+                "amount": sum(x["amount"] for x in rest),
+            }
+        ]
 
     sizes = query(f"""
-        SELECT {band_index('loan_amount', SIZE_BANDS)} AS band, count(), sum(loan_amount)
+        SELECT {band_index("loan_amount", SIZE_BANDS)} AS band, count(), sum(loan_amount)
         FROM {loans} GROUP BY band
     """)
     tenors = query(f"""
@@ -148,19 +167,28 @@ def portfolio_summary(client, days: int, product: str):
     options = query("SELECT product_code, product_name FROM loan_dw.dim_product FINAL ORDER BY product_name")
 
     return {
-        "days": days, "product": product,
+        "days": days,
+        "product": product,
         **current,
         "decision_hours": float(decision[1]) if decision[0] else None,
         "previous": previous,
-        "trend_unit": unit, "trend": trend,
-        "products": [{"label": row[0] or "Unknown", "applications": int(row[1]), "amount": float(row[2] or 0),
-                      "approval_rate": int(row[3]) / (int(row[3]) + int(row[4])) if row[3] + row[4] else None}
-                     for row in products],
+        "trend_unit": unit,
+        "trend": trend,
+        "products": [
+            {
+                "label": row[0] or "Unknown",
+                "applications": int(row[1]),
+                "amount": float(row[2] or 0),
+                "approval_rate": int(row[3]) / (int(row[3]) + int(row[4])) if row[3] + row[4] else None,
+            }
+            for row in products
+        ],
         "cities": city_items,
         "sizes": fill_bands(sizes, SIZE_BANDS),
-        "tenors": [{"label": f"{int(row[0])} mo", "applications": int(row[1]), "amount": float(row[2] or 0)}
-                   for row in tenors],
+        "tenors": [
+            {"label": f"{int(row[0])} mo", "applications": int(row[1]), "amount": float(row[2] or 0)} for row in tenors
+        ],
         "pending_age": fill_bands(ages, AGE_BANDS),
         "product_options": [{"code": row[0], "name": row[1]} for row in options],
-        "updated_at": updated[0][0].replace(tzinfo=timezone.utc) if updated else None,
+        "updated_at": updated[0][0].replace(tzinfo=UTC) if updated else None,
     }

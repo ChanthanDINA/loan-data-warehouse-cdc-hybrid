@@ -1,9 +1,9 @@
-# Overlay for the shared postgres-lab Compose file. Apply it with apply.ps1.
+# Overlay for the PostgreSQL server Compose file. Apply it with apply.ps1.
 # Settings are start options, not ALTER SYSTEM, so going back to the original
 # image and Compose file always starts cleanly.
 services:
   postgres:
-    image: postgres-lab-policy:17
+    image: dlp-postgres:17
     build: !reset null
     command:
       - postgres

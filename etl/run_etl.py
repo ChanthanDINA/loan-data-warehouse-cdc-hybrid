@@ -1,4 +1,3 @@
-
 # ============================================================
 # WEEK 7 - DIGITAL LENDING DATA WAREHOUSE
 # Incremental PostgreSQL OLTP -> ClickHouse OLAP
@@ -16,23 +15,21 @@
 # Target: ClickHouse
 # ============================================================
 
+import hashlib
 import os
 import sys
-import hashlib
 import uuid
-
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-import psycopg
 import clickhouse_connect
+import psycopg
 
 # pii, loan_policy and cdc_monitor live in the portal folder (/app in the container).
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import pii  # noqa: E402
 from cdc_monitor import clickhouse_tls  # noqa: E402
 from loan_policy import mask_phone  # noqa: E402
-
 
 # ============================================================
 # CONFIGURATION
@@ -41,10 +38,7 @@ from loan_policy import mask_phone  # noqa: E402
 PG_DSN = os.getenv("PG_DSN")
 
 if not PG_DSN:
-    raise RuntimeError(
-        "PG_DSN environment variable is required. "
-        "Configure it in docker-compose.yml."
-    )
+    raise RuntimeError("PG_DSN environment variable is required. Configure it in docker-compose.yml.")
 
 # Re-read a short window each run so rows committed late by long transactions
 # are not skipped. Every fact load below is idempotent, so replays are safe.
@@ -67,24 +61,22 @@ CH_DATABASE = os.getenv("CLICKHOUSE_DATABASE", "loan_dw")
 # HELPER FUNCTIONS
 # ============================================================
 
+
 def skey(*parts):
     """Generate deterministic surrogate keys."""
 
     raw = "|".join(map(str, parts)).encode()
 
-    return int(
-        hashlib.sha256(raw).hexdigest()[:15],
-        16
-    )
+    return int(hashlib.sha256(raw).hexdigest()[:15], 16)
 
 
 def utc(value):
     """Normalize datetime to UTC."""
 
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
+        return value.replace(tzinfo=UTC)
 
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 def chdt(value):
@@ -126,13 +118,13 @@ def watermark(pg, name):
         FROM etl_watermarks
         WHERE pipeline_name = %s
         """,
-        (name,)
+        (name,),
     ).fetchone()
 
     if result:
         return result[0]
 
-    return datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return datetime(1970, 1, 1, tzinfo=UTC)
 
 
 def save_wm(pg, name, timestamp):
@@ -150,13 +142,14 @@ def save_wm(pg, name, timestamp):
         DO UPDATE SET
             last_success_at = EXCLUDED.last_success_at
         """,
-        (name, timestamp)
+        (name, timestamp),
     )
 
 
 # ============================================================
 # CLICKHOUSE DIMENSION LOOKUPS
 # ============================================================
+
 
 def current_dims(ch):
     """
@@ -180,10 +173,7 @@ def current_dims(ch):
         """
     ).result_rows
 
-    return {
-        int(row[0]): (tuple(row[1:4]), int(row[4]))
-        for row in rows
-    }
+    return {int(row[0]): (tuple(row[1:4]), int(row[4])) for row in rows}
 
 
 def resolve_customer(ch, customer_id, loan_created_at):
@@ -215,10 +205,7 @@ def resolve_customer(ch, customer_id, loan_created_at):
 
         LIMIT 1
         """,
-        parameters={
-            "cid": int(customer_id),
-            "ts_ms": timestamp_ms
-        }
+        parameters={"cid": int(customer_id), "ts_ms": timestamp_ms},
     ).result_rows
 
     if result:
@@ -242,9 +229,7 @@ def resolve_customer(ch, customer_id, loan_created_at):
 
         LIMIT 1
         """,
-        parameters={
-            "cid": int(customer_id)
-        }
+        parameters={"cid": int(customer_id)},
     ).result_rows
 
     if fallback:
@@ -257,8 +242,7 @@ def resolve_customer(ch, customer_id, loan_created_at):
         return int(fallback[0][0])
 
     raise RuntimeError(
-        f"Missing customer dimension for customer_id={customer_id}. "
-        "Customer dimension bootstrap failed."
+        f"Missing customer dimension for customer_id={customer_id}. Customer dimension bootstrap failed."
     )
 
 
@@ -266,11 +250,11 @@ def resolve_customer(ch, customer_id, loan_created_at):
 # MAIN ETL PROCESS
 # ============================================================
 
-def main():
 
+def main():
     batch_id = str(uuid.uuid4())
 
-    started_at = datetime.now(timezone.utc)
+    started_at = datetime.now(UTC)
 
     read = 0
     written = 0
@@ -279,7 +263,6 @@ def main():
     ch = None
 
     try:
-
         # ----------------------------------------------------
         # 1. CONNECT TO POSTGRESQL
         # ----------------------------------------------------
@@ -292,9 +275,7 @@ def main():
         # reference a customer that the dimension scan did not see.
         pg.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
 
-        locked = pg.execute(
-            "SELECT pg_try_advisory_lock(%s)", (ETL_LOCK_KEY,)
-        ).fetchone()[0]
+        locked = pg.execute("SELECT pg_try_advisory_lock(%s)", (ETL_LOCK_KEY,)).fetchone()[0]
 
         if not locked:
             print("Another ETL run is already in progress.")
@@ -312,12 +293,7 @@ def main():
         print("Connecting to ClickHouse...")
 
         ch = clickhouse_connect.get_client(
-            host=CH_HOST,
-            port=CH_PORT,
-            username=CH_USER,
-            password=CH_PASSWORD,
-            database=CH_DATABASE,
-            **clickhouse_tls()
+            host=CH_HOST, port=CH_PORT, username=CH_USER, password=CH_PASSWORD, database=CH_DATABASE, **clickhouse_tls()
         )
 
         print("ClickHouse connected.")
@@ -326,7 +302,8 @@ def main():
         # same way as mask_phone(), so they compare equal on the next run.
         if ch.query("SELECT count() FROM dim_customer WHERE NOT startsWith(phone, '•')").result_rows[0][0]:
             ch.command(
-                "ALTER TABLE dim_customer UPDATE phone = concat(repeat('•', toUInt64(greatest(lengthUTF8(phone) - 3, 3))), "
+                "ALTER TABLE dim_customer UPDATE phone = "
+                "concat(repeat('•', toUInt64(greatest(lengthUTF8(phone) - 3, 3))), "
                 "substringUTF8(phone, toInt64(greatest(lengthUTF8(phone) - 2, 1)))) "
                 "WHERE NOT startsWith(phone, '•') SETTINGS mutations_sync = 2"
             )
@@ -387,53 +364,33 @@ def main():
         customer_rows = []
         known_dims = current_dims(ch)
 
-        for (
-            customer_id,
-            customer_name,
-            phone,
-            city,
-            created_at,
-            updated_at
-        ) in customers:
-
+        for customer_id, customer_name, phone, city, created_at, updated_at in customers:
             old = known_dims.get(customer_id)
 
             # Names are decrypted for reporting. Phone numbers are not needed
             # there and are kept masked.
             customer_name = pii.decrypt(customer_name, "customer_name")
             phone = mask_phone(pii.decrypt(phone, "phone"))
-            attributes = (
-                customer_name,
-                phone,
-                city
-            )
+            attributes = (customer_name, phone, city)
 
             # First version of a customer
             if old is None:
-
                 effective_at = utc(created_at)
 
             # New SCD Type 2 version only when
             # tracked customer attributes change.
             elif old[0] != attributes:
-
                 effective_at = utc(updated_at)
 
                 # A new version must sort after the current one, otherwise it
                 # would never become current and be re-inserted on every run.
                 if epoch_ms(effective_at) <= old[1]:
-                    effective_at = datetime.fromtimestamp(
-                        (old[1] + 1) / 1000, tz=timezone.utc
-                    )
+                    effective_at = datetime.fromtimestamp((old[1] + 1) / 1000, tz=UTC)
 
             else:
-
                 continue
 
-            customer_key = skey(
-                customer_id,
-                effective_at.isoformat()
-            )
+            customer_key = skey(customer_id, effective_at.isoformat())
 
             row_version = epoch_ms(effective_at)
 
@@ -446,12 +403,11 @@ def main():
                     city,
                     chdt(effective_at),
                     chdt(updated_at),
-                    row_version
+                    row_version,
                 )
             )
 
         if customer_rows:
-
             ch.insert(
                 "dim_customer",
                 customer_rows,
@@ -463,8 +419,8 @@ def main():
                     "city",
                     "effective_from",
                     "source_updated_at",
-                    "row_version"
-                ]
+                    "row_version",
+                ],
             )
 
         read += len(customers)
@@ -474,16 +430,9 @@ def main():
         # Full customer scan above provides bootstrap recovery.
         customer_cutoff = source_now
 
-        save_wm(
-            pg,
-            "customers",
-            customer_cutoff
-        )
+        save_wm(pg, "customers", customer_cutoff)
 
-        print(
-            f"Customers read={len(customers)}, "
-            f"dimension versions inserted={len(customer_rows)}"
-        )
+        print(f"Customers read={len(customers)}, dimension versions inserted={len(customer_rows)}")
 
         # ====================================================
         # 5. PRODUCT DIMENSION
@@ -508,20 +457,11 @@ def main():
         product_rows = []
 
         for product_id, code, name, rate in products:
-
             product_rows.append(
-                (
-                    skey("product", product_id),
-                    product_id,
-                    code,
-                    name,
-                    Decimal(rate),
-                    epoch_ms(source_now)
-                )
+                (skey("product", product_id), product_id, code, name, Decimal(rate), epoch_ms(source_now))
             )
 
         if product_rows:
-
             ch.insert(
                 "dim_product",
                 product_rows,
@@ -531,17 +471,14 @@ def main():
                     "product_code",
                     "product_name",
                     "annual_interest_rate",
-                    "row_version"
-                ]
+                    "row_version",
+                ],
             )
 
         read += len(products)
         written += len(product_rows)
 
-        print(
-            f"Products read={len(products)}, "
-            f"rows written={len(product_rows)}"
-        )
+        print(f"Products read={len(products)}, rows written={len(product_rows)}")
 
         # ====================================================
         # 6. LATEST-STATE APPLICATION FACT
@@ -549,10 +486,7 @@ def main():
 
         print("Processing loan application facts...")
 
-        app_watermark = watermark(
-            pg,
-            "applications"
-        )
+        app_watermark = watermark(pg, "applications")
 
         app_cutoff = source_now
 
@@ -577,10 +511,7 @@ def main():
 
             ORDER BY updated_at, loan_id
             """,
-            (
-                app_watermark - timedelta(seconds=OVERLAP),
-                app_cutoff
-            )
+            (app_watermark - timedelta(seconds=OVERLAP), app_cutoff),
         ).fetchall()
 
         application_rows = []
@@ -595,20 +526,12 @@ def main():
             purpose,
             status,
             created_at,
-            updated_at
+            updated_at,
         ) in applications:
-
             # Customer dimension must be available first.
-            customer_key = resolve_customer(
-                ch,
-                customer_id,
-                created_at
-            )
+            customer_key = resolve_customer(ch, customer_id, created_at)
 
-            product_key = skey(
-                "product",
-                product_id
-            )
+            product_key = skey("product", product_id)
 
             application_rows.append(
                 (
@@ -623,12 +546,11 @@ def main():
                     status,
                     chdt(created_at),
                     chdt(updated_at),
-                    epoch_ms(updated_at)
+                    epoch_ms(updated_at),
                 )
             )
 
         if application_rows:
-
             ch.insert(
                 "fact_loan_application",
                 application_rows,
@@ -644,23 +566,16 @@ def main():
                     "loan_status",
                     "source_created_at",
                     "source_updated_at",
-                    "row_version"
-                ]
+                    "row_version",
+                ],
             )
 
         read += len(applications)
         written += len(application_rows)
 
-        save_wm(
-            pg,
-            "applications",
-            app_cutoff
-        )
+        save_wm(pg, "applications", app_cutoff)
 
-        print(
-            f"Applications read={len(applications)}, "
-            f"facts written={len(application_rows)}"
-        )
+        print(f"Applications read={len(applications)}, facts written={len(application_rows)}")
 
         # ====================================================
         # 6b. RECONCILE DELETED APPLICATIONS
@@ -671,9 +586,7 @@ def main():
 
         source_loans = {
             (row[0], utc(row[1]).date())
-            for row in pg.execute(
-                "SELECT loan_id, created_at FROM loan_applications"
-            ).fetchall()
+            for row in pg.execute("SELECT loan_id, created_at FROM loan_applications").fetchall()
         }
 
         fact_columns = [
@@ -688,7 +601,7 @@ def main():
             "loan_status",
             "source_created_at",
             "source_updated_at",
-            "row_version"
+            "row_version",
         ]
 
         active_facts = ch.query(
@@ -700,16 +613,11 @@ def main():
         ).result_rows
 
         if active_facts and not source_loans:
-
             # Almost certainly a source outage or reset, not a real purge.
-            print(
-                "WARNING: Source has no loan applications; "
-                "skipping delete reconciliation."
-            )
+            print("WARNING: Source has no loan applications; skipping delete reconciliation.")
             deleted_rows = []
 
         else:
-
             deleted_rows = [
                 # Must outrank the stored version, but stay below any later
                 # source update so a restored loan becomes active again.
@@ -719,12 +627,7 @@ def main():
             ]
 
         if deleted_rows:
-
-            ch.insert(
-                "fact_loan_application",
-                deleted_rows,
-                column_names=fact_columns + ["is_deleted"]
-            )
+            ch.insert("fact_loan_application", deleted_rows, column_names=fact_columns + ["is_deleted"])
 
         written += len(deleted_rows)
 
@@ -736,10 +639,7 @@ def main():
 
         print("Processing application-created events...")
 
-        created_watermark = watermark(
-            pg,
-            "application_created"
-        )
+        created_watermark = watermark(pg, "application_created")
 
         created_cutoff = source_now
 
@@ -757,10 +657,7 @@ def main():
 
             ORDER BY created_at, loan_id
             """,
-            (
-                created_watermark - timedelta(seconds=OVERLAP),
-                created_cutoff
-            )
+            (created_watermark - timedelta(seconds=OVERLAP), created_cutoff),
         ).fetchall()
 
         # The monthly materialized view counts every insert, so a replayed row
@@ -776,42 +673,24 @@ def main():
         }
 
         created_rows = [
-            (
-                loan_id,
-                utc(created_at).date(),
-                Decimal(amount),
-                chdt(created_cutoff)
-            )
+            (loan_id, utc(created_at).date(), Decimal(amount), chdt(created_cutoff))
             for loan_id, created_at, amount in created_records
             if (loan_id, utc(created_at).date()) not in already_loaded
         ]
 
         if created_rows:
-
             ch.insert(
                 "fact_loan_application_created",
                 created_rows,
-                column_names=[
-                    "loan_id",
-                    "application_date",
-                    "loan_amount",
-                    "ingested_at"
-                ]
+                column_names=["loan_id", "application_date", "loan_amount", "ingested_at"],
             )
 
         read += len(created_records)
         written += len(created_rows)
 
-        save_wm(
-            pg,
-            "application_created",
-            created_cutoff
-        )
+        save_wm(pg, "application_created", created_cutoff)
 
-        print(
-            f"Application-created events read={len(created_records)}, "
-            f"written={len(created_rows)}"
-        )
+        print(f"Application-created events read={len(created_records)}, written={len(created_rows)}")
 
         # ====================================================
         # 8. LOAN STATUS EVENT FACT
@@ -819,10 +698,7 @@ def main():
 
         print("Processing loan status events...")
 
-        event_watermark = watermark(
-            pg,
-            "status_events"
-        )
+        event_watermark = watermark(pg, "status_events")
 
         event_cutoff = source_now
 
@@ -849,10 +725,7 @@ def main():
 
             ORDER BY h.changed_at, h.status_event_id
             """,
-            (
-                event_watermark - timedelta(seconds=OVERLAP),
-                event_cutoff
-            )
+            (event_watermark - timedelta(seconds=OVERLAP), event_cutoff),
         ).fetchall()
 
         event_rows = []
@@ -866,19 +739,11 @@ def main():
             new_status,
             changed_at,
             changed_by,
-            created_at
+            created_at,
         ) in events:
+            customer_key = resolve_customer(ch, customer_id, created_at)
 
-            customer_key = resolve_customer(
-                ch,
-                customer_id,
-                created_at
-            )
-
-            product_key = skey(
-                "product",
-                product_id
-            )
+            product_key = skey("product", product_id)
 
             event_rows.append(
                 (
@@ -890,12 +755,11 @@ def main():
                     old_status or "",
                     new_status,
                     chdt(changed_at),
-                    changed_by
+                    changed_by,
                 )
             )
 
         if event_rows:
-
             ch.insert(
                 "fact_loan_status_event",
                 event_rows,
@@ -908,23 +772,16 @@ def main():
                     "old_status",
                     "new_status",
                     "changed_at",
-                    "changed_by"
-                ]
+                    "changed_by",
+                ],
             )
 
         read += len(events)
         written += len(event_rows)
 
-        save_wm(
-            pg,
-            "status_events",
-            event_cutoff
-        )
+        save_wm(pg, "status_events", event_cutoff)
 
-        print(
-            f"Status events read={len(events)}, "
-            f"written={len(event_rows)}"
-        )
+        print(f"Status events read={len(events)}, written={len(event_rows)}")
 
         # ====================================================
         # 9. COMMIT POSTGRESQL WATERMARKS
@@ -936,7 +793,7 @@ def main():
         # 10. ETL AUDIT LOG
         # ====================================================
 
-        finished_at = datetime.now(timezone.utc)
+        finished_at = datetime.now(UTC)
 
         ch.insert(
             "etl_audit",
@@ -949,7 +806,7 @@ def main():
                     read,
                     written,
                     "SUCCESS",
-                    "Incremental ETL completed successfully"
+                    "Incremental ETL completed successfully",
                 )
             ],
             column_names=[
@@ -960,8 +817,8 @@ def main():
                 "rows_read",
                 "rows_written",
                 "status",
-                "message"
-            ]
+                "message",
+            ],
         )
 
         # ====================================================
@@ -980,12 +837,10 @@ def main():
         print("=" * 60)
 
     except Exception as exc:
-
         if pg is not None:
             pg.rollback()
 
         if ch is not None:
-
             try:
                 ch.insert(
                     "etl_audit",
@@ -994,11 +849,11 @@ def main():
                             "loan_oltp_to_loan_dw",
                             batch_id,
                             chdt(started_at),
-                            chdt(datetime.now(timezone.utc)),
+                            chdt(datetime.now(UTC)),
                             read,
                             written,
                             "FAILED",
-                            str(exc)[:1000]
+                            str(exc)[:1000],
                         )
                     ],
                     column_names=[
@@ -1009,8 +864,8 @@ def main():
                         "rows_read",
                         "rows_written",
                         "status",
-                        "message"
-                    ]
+                        "message",
+                    ],
                 )
 
             except Exception:
@@ -1026,7 +881,6 @@ def main():
         raise
 
     finally:
-
         if pg is not None:
             pg.close()
 

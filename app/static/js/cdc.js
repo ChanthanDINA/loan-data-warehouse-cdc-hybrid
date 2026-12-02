@@ -1,5 +1,5 @@
 /*
- * CDC Control Room: pipeline health, captured events and the training playground.
+ * CDC Control Room: pipeline health, captured events and the live demo.
  * Loaded after analytics.js; uses apiRequest, portalDialog, drawChart and column.
  */
 
@@ -19,7 +19,7 @@ let cdcTraceRun = 0;
 
 const cdcIsAdmin = () => ['ADMIN', 'SUPERADMIN'].includes(currentUser?.role);
 const cdcVisible = () => $('cdc').classList.contains('active') && !document.hidden && Boolean(accessToken);
-const tableName = name => ({ cdc_demo_events: 'Playground', customers: 'Customers', loan_products: 'Loan products',
+const tableName = name => ({ cdc_demo_events: 'Live demo', customers: 'Customers', loan_products: 'Loan products',
     loan_applications: 'Loan applications', loan_status_history: 'Status history' })[name] || name;
 const clock = value => value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
 const milliseconds = value => value === null || value === undefined || value < 0 ? '—'
@@ -45,7 +45,7 @@ async function loadCdc() {
     document.querySelectorAll('[data-cdc-admin]').forEach(node => { node.hidden = !cdcIsAdmin(); });
     await refreshCdc();
     if ($('cdc-events-tab').classList.contains('active')) loadCdcEvents();
-    if ($('cdc-playground-tab').classList.contains('active')) loadCdcPlayground();
+    if ($('cdc-demo-tab').classList.contains('active')) loadCdcDemo();
 }
 
 async function refreshCdc() {
@@ -239,14 +239,14 @@ function cdcSteps(event, waiting = false) {
 }
 
 // =========================================================
-// PLAYGROUND
+// LIVE DEMO
 // =========================================================
 
-async function loadCdcPlayground() {
+async function loadCdcDemo() {
     try {
-        cdcDemoRows = await apiRequest('/api/cdc/playground');
+        cdcDemoRows = await apiRequest('/api/cdc/demo');
         $('cdcDemoRows').innerHTML = cdcDemoRows.map(row => `<tr>
-            <td data-label="ID">${Number(row.demo_id)}</td><td data-label="Name"><strong>${escapeHTML(row.student_name)}</strong></td>
+            <td data-label="ID">${Number(row.demo_id)}</td><td data-label="Name"><strong>${escapeHTML(row.name)}</strong></td>
             <td data-label="City">${escapeHTML(row.city)}</td><td data-label="Status"><span class="badge text-bg-light">${escapeHTML(readable(row.status))}</span></td>
             <td data-label="Updated">${new Date(row.updated_at).toLocaleString()}</td>
             <td class="num"><div class="loan-row-actions"><button type="button" class="btn btn-sm btn-outline-secondary" onclick="editCdcRow(${Number(row.demo_id)})">Update</button>
@@ -261,13 +261,13 @@ async function editCdcRow(id = null) {
     const row = cdcDemoRows.find(item => item.demo_id === id);
     const result = await portalDialog({
         icon: row ? 'bi-pencil-square' : 'bi-plus-lg', title: row ? `Update record ${id}` : 'Insert record',
-        subtitle: 'Training data only', confirmText: row ? 'Update' : 'Insert', focus: '#demoName',
-        body: `${dialogField({ id: 'demoName', label: 'Name', value: row?.student_name || '', attrs: 'maxlength="120"' })}
+        subtitle: 'Demo data only', confirmText: row ? 'Update' : 'Insert', focus: '#demoName',
+        body: `${dialogField({ id: 'demoName', label: 'Name', value: row?.name || '', attrs: 'maxlength="120"' })}
             ${dialogField({ id: 'demoCity', label: 'City', value: row?.city || 'Phnom Penh', attrs: 'maxlength="100"' })}
             ${dialogField({ id: 'demoStatus', label: 'Status', value: row?.status || 'NEW', options: ['NEW', 'IN_PROGRESS', 'COMPLETED'].map(code => [code, readable(code)]) })}`,
         preConfirm: () => {
-            const body = JSON.stringify({ student_name: fieldValue('demoName', 1, 'Enter a name.'), city: fieldValue('demoCity', 1, 'Enter a city.'), status: $('demoStatus').value });
-            return apiRequest('/api/cdc/playground' + (row ? `/${id}` : ''), { method: row ? 'PUT' : 'POST', body });
+            const body = JSON.stringify({ name: fieldValue('demoName', 1, 'Enter a name.'), city: fieldValue('demoCity', 1, 'Enter a city.'), status: $('demoStatus').value });
+            return apiRequest('/api/cdc/demo' + (row ? `/${id}` : ''), { method: row ? 'PUT' : 'POST', body });
         }
     });
     if (result.isConfirmed) followCdcChange(result.value);
@@ -276,14 +276,14 @@ async function editCdcRow(id = null) {
 async function deleteCdcRow(id) {
     const row = cdcDemoRows.find(item => item.demo_id === id);
     const result = await portalDialog({
-        icon: 'bi-trash3', tone: 'danger', title: `Delete record ${id}`, subtitle: escapeHTML(row?.student_name || ''), confirmText: 'Delete',
-        body: dialogNote('neutral', 'bi-info-circle', 'Removes this training record from PostgreSQL.'),
-        preConfirm: () => apiRequest(`/api/cdc/playground/${id}`, { method: 'DELETE' })
+        icon: 'bi-trash3', tone: 'danger', title: `Delete record ${id}`, subtitle: escapeHTML(row?.name || ''), confirmText: 'Delete',
+        body: dialogNote('neutral', 'bi-info-circle', 'Removes this demo record from PostgreSQL.'),
+        preConfirm: () => apiRequest(`/api/cdc/demo/${id}`, { method: 'DELETE' })
     });
     if (result.isConfirmed) followCdcChange(result.value);
 }
 
-/** Polls until the change lands, so students can watch it travel. */
+/** Polls until the change lands, so its journey can be watched. */
 async function followCdcChange(change) {
     const run = ++cdcTraceRun;
     const host = $('cdcTrace');
@@ -292,13 +292,13 @@ async function followCdcChange(change) {
         host.innerHTML = `<div class="card info-card mb-3"><h3 class="section-title mb-3">${label}</h3>${cdcSteps(event, !event)}${note}</div>`;
     };
     draw(null, '');
-    loadCdcPlayground();
+    loadCdcDemo();
     for (let attempt = 0; attempt < 30; attempt++) {
         await new Promise(resolve => setTimeout(resolve, 1000));
         if (run !== cdcTraceRun || !accessToken) return;
         let event;
         try {
-            event = await apiRequest(`/api/cdc/playground/${change.demo_id}/trace?` + new URLSearchParams({ since: change.at, operation: change.operation }));
+            event = await apiRequest(`/api/cdc/demo/${change.demo_id}/trace?` + new URLSearchParams({ since: change.at, operation: change.operation }));
         } catch (_) { continue; }
         if (event.landed_at) {
             draw(event, `<div class="ui-note tone-success mb-0"><i class="bi bi-check-circle-fill" aria-hidden="true"></i><div>Reached the warehouse in ${milliseconds(new Date(event.landed_at) - new Date(event.committed_at))}.</div>
@@ -323,7 +323,7 @@ $('cdcEventSearch').addEventListener('input', () => {
 });
 $('cdcEventsMore').addEventListener('click', () => loadCdcEvents({ more: true }));
 $('cdc-events-tab').addEventListener('shown.bs.tab', () => loadCdcEvents());
-$('cdc-playground-tab').addEventListener('shown.bs.tab', loadCdcPlayground);
+$('cdc-demo-tab').addEventListener('shown.bs.tab', loadCdcDemo);
 $('cdc').addEventListener('click', event => {
     const button = event.target.closest('[data-event]');
     if (button) viewCdcEvent(button.dataset.event);

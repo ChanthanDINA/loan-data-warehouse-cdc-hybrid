@@ -21,10 +21,10 @@ param(
     [switch]$AllowDataLoss,
     [switch]$Yes,
     [switch]$Auto,
-    [string]$TaskName = 'PostgresClusterWatchdog',
-    [string]$StackDir = 'C:\DataEngineering\b. postgres-db',
-    [string]$Container = 'postgres-lab',
-    [string]$Image = 'postgres-lab-policy:17',
+    [string]$TaskName = 'DlpPostgresWatchdog',
+    [string]$StackDir = 'C:\DataEngineering\postgres-cluster',
+    [string]$Container = 'dlp-postgres-primary',
+    [string]$Image = 'dlp-postgres:17',
     [string]$ConnectUrl = 'http://localhost:8083'
 )
 $policyDir = Join-Path $PSScriptRoot '..\password_policy'
@@ -70,7 +70,7 @@ function Set-Settings([hashtable]$Values) {
     Move-Item -LiteralPath "$envFile.new" -Destination $envFile -Force
 }
 function Test-Enabled { (Get-Setting 'COMPOSE_FILE') -like '*compose.cluster.yaml*' }
-function Get-NodeName([string]$Name) { Get-Setting ($Name.ToUpper() + '_NAME') "postgres-$Name" }
+function Get-NodeName([string]$Name) { Get-Setting ($Name.ToUpper() + '_NAME') "dlp-postgres-$Name" }
 
 # ---------- docker and SQL ----------
 function Invoke-Compose { Push-Location -LiteralPath $StackDir; try { docker compose @args | Out-Host; $script:composeOk = ($LASTEXITCODE -eq 0) } finally { Pop-Location } }
@@ -115,7 +115,7 @@ function New-Secret {
 }
 function Get-Network { docker inspect $Container --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' | ForEach-Object { ($_ -split '\s+')[0] } }
 function New-Volume([string]$Name) {
-    $volume = '{0}_{1}_{2}' -f (Get-Setting 'CLUSTER_PREFIX' 'postgres-db'), $Name, (Get-Date -Format 'yyyyMMddHHmmss')
+    $volume = '{0}_{1}_{2}' -f (Get-Setting 'CLUSTER_PREFIX' 'dlp-postgres'), $Name, (Get-Date -Format 'yyyyMMddHHmmss')
     docker volume create $volume | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Docker could not create a volume.' }
     $volume
@@ -156,7 +156,7 @@ function Copy-Node([string]$Name, [string]$Volume) {
     $saved = $env:PGPASSWORD
     try {
         $env:PGPASSWORD = Get-Setting 'REPLICATION_PASSWORD'
-        docker run --rm --network (Get-Network) -e PGPASSWORD -v "${Volume}:/var/lib/postgresql/data" --user postgres --entrypoint pg_basebackup $Image -d "host=$Container user=replicator dbname=postgres application_name=$Name$tls" -w -D /var/lib/postgresql/data -R -X stream -S $Name -c fast 2>&1 | ForEach-Object { "$_" } | Out-Host
+        docker run --rm --network (Get-Network) -e PGPASSWORD -v "${Volume}:/var/lib/postgresql/data" --user postgres --entrypoint pg_basebackup $Image -d "host=postgres user=replicator dbname=postgres application_name=$Name$tls" -w -D /var/lib/postgresql/data -R -X stream -S $Name -c fast 2>&1 | ForEach-Object { "$_" } | Out-Host
         $copied = $LASTEXITCODE -eq 0
         # The copy itself is encrypted; afterwards the standby also checks the primary's
         # certificate against the CA file that came with the copy.
@@ -505,7 +505,7 @@ function Enable-Cluster {
     foreach ($file in $base, $clusterFile) { if (-not (Test-Path -LiteralPath $file)) { Stop-WithError "File not found: $file" } }
     if ((Get-Setting 'COMPOSE_FILE') -notlike '*compose.policy.yaml*') { Stop-WithError 'Apply the password policy first (apply.ps1).' }
     $volume = docker inspect $Container --format '{{range .Mounts}}{{if eq .Destination \"/var/lib/postgresql/data\"}}{{.Name}}{{end}}{{end}}'
-    $expected = Get-Setting 'PRIMARY_VOLUME' "$(Get-Setting 'CLUSTER_PREFIX' 'postgres-db')_postgres_data"
+    $expected = Get-Setting 'PRIMARY_VOLUME' "$(Get-Setting 'CLUSTER_PREFIX' 'dlp-postgres')_postgres_data"
     if ($volume -ne $expected) { Stop-WithError "$Container uses volume '$volume', expected '$expected'." }
     Initialize-AdminPassword
     if ((Get-Value 'SHOW wal_level;') -ne 'logical') { Stop-WithError 'wal_level must be logical.' }

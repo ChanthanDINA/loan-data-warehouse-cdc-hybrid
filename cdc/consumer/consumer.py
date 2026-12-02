@@ -11,7 +11,7 @@ import logging
 import os
 import signal
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import clickhouse_connect
 from confluent_kafka import Consumer, KafkaError, KafkaException
@@ -20,7 +20,7 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO"),
     format="%(asctime)s %(levelname)s %(message)s",
 )
-log = logging.getLogger("loan-cdc-consumer")
+log = logging.getLogger("dlp-cdc-consumer")
 
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
 
@@ -29,8 +29,11 @@ def kafka_tls():
     """Settings for Kafka over TLS (KAFKA_SECURITY_PROTOCOL=SSL)."""
     if os.getenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT").upper() != "SSL":
         return {}
-    return {"security.protocol": "SSL", "ssl.ca.location": os.environ["KAFKA_SSL_CA_FILE"],
-            "ssl.endpoint.identification.algorithm": "https"}
+    return {
+        "security.protocol": "SSL",
+        "ssl.ca.location": os.environ["KAFKA_SSL_CA_FILE"],
+        "ssl.endpoint.identification.algorithm": "https",
+    }
 
 
 def clickhouse_tls():
@@ -65,17 +68,19 @@ ch = clickhouse_connect.get_client(
     **clickhouse_tls(),
 )
 
-consumer = Consumer({
-    "bootstrap.servers": BOOTSTRAP,
-    "group.id": GROUP_ID,
-    "auto.offset.reset": "earliest",
-    "enable.auto.commit": False,
-    "enable.partition.eof": False,
-    "allow.auto.create.topics": False,
-    # Debezium creates a topic with its first event; notice it quickly.
-    "topic.metadata.refresh.interval.ms": 10000,
-    **kafka_tls(),
-})
+consumer = Consumer(
+    {
+        "bootstrap.servers": BOOTSTRAP,
+        "group.id": GROUP_ID,
+        "auto.offset.reset": "earliest",
+        "enable.auto.commit": False,
+        "enable.partition.eof": False,
+        "allow.auto.create.topics": False,
+        # Debezium creates a topic with its first event; notice it quickly.
+        "topic.metadata.refresh.interval.ms": 10000,
+        **kafka_tls(),
+    }
+)
 
 running = True
 
@@ -108,35 +113,50 @@ def flush(batch):
     # Batch item: (topic, partition, offset, key, payload, op, source_ts_ms, kafka_ts)
     rows = []
     for topic, partition, offset, key, payload, op, source_ts_ms, kafka_ts in batch:
-        rows.append((
-            f"{topic}:{partition}:{offset}",
-            topic,
-            partition,
-            offset,
-            as_json(key),
-            as_json(payload),
-            op or "unknown",
-            source_ts_ms,
-            kafka_ts,
-            datetime.now(timezone.utc),
-        ))
+        rows.append(
+            (
+                f"{topic}:{partition}:{offset}",
+                topic,
+                partition,
+                offset,
+                as_json(key),
+                as_json(payload),
+                op or "unknown",
+                source_ts_ms,
+                kafka_ts,
+                datetime.now(UTC),
+            )
+        )
     # Retry transient ClickHouse failures without committing Kafka offsets.
     # If all attempts fail, terminate; Docker restarts the process and Kafka
     # redelivers the uncommitted records (at-least-once delivery).
     for attempt in range(1, MAX_INSERT_RETRIES + 1):
         try:
-            ch.insert("cdc_events", rows, column_names=[
-                "event_id", "topic", "kafka_partition", "kafka_offset",
-                "message_key", "payload", "operation", "source_ts_ms",
-                "kafka_timestamp", "ingested_at",
-            ])
+            ch.insert(
+                "cdc_events",
+                rows,
+                column_names=[
+                    "event_id",
+                    "topic",
+                    "kafka_partition",
+                    "kafka_offset",
+                    "message_key",
+                    "payload",
+                    "operation",
+                    "source_ts_ms",
+                    "kafka_timestamp",
+                    "ingested_at",
+                ],
+            )
             break
         except Exception:
             if attempt >= MAX_INSERT_RETRIES:
                 log.exception("ClickHouse insert failed after %d attempts; offsets remain uncommitted", attempt)
                 raise
             delay = min(2 ** (attempt - 1), 30)
-            log.exception("ClickHouse insert attempt %d/%d failed; retrying in %d seconds", attempt, MAX_INSERT_RETRIES, delay)
+            log.exception(
+                "ClickHouse insert attempt %d/%d failed; retrying in %d seconds", attempt, MAX_INSERT_RETRIES, delay
+            )
             time.sleep(delay)
     # Synchronous commit only after ClickHouse insert succeeds.
     consumer.commit(asynchronous=False)
@@ -156,8 +176,7 @@ def main():
                 if msg.error():
                     # A topic Debezium has not created yet, or a retriable broker
                     # error, must not put the consumer into a restart loop.
-                    if (msg.error().retriable()
-                            or msg.error().code() == KafkaError.UNKNOWN_TOPIC_OR_PART):
+                    if msg.error().retriable() or msg.error().code() == KafkaError.UNKNOWN_TOPIC_OR_PART:
                         log.warning("Transient Kafka error: %s", msg.error())
                         continue
                     raise KafkaException(msg.error())
@@ -171,13 +190,21 @@ def main():
                     source_ts = payload.get("ts_ms")
                 ts_type, ts_value = msg.timestamp()
                 if ts_value is None or ts_value < 0:
-                    kafka_ts = datetime.now(timezone.utc)
+                    kafka_ts = datetime.now(UTC)
                 else:
-                    kafka_ts = datetime.fromtimestamp(ts_value / 1000, tz=timezone.utc)
-                batch.append((
-                    msg.topic(), msg.partition(), msg.offset(), key, payload,
-                    op, source_ts, kafka_ts,
-                ))
+                    kafka_ts = datetime.fromtimestamp(ts_value / 1000, tz=UTC)
+                batch.append(
+                    (
+                        msg.topic(),
+                        msg.partition(),
+                        msg.offset(),
+                        key,
+                        payload,
+                        op,
+                        source_ts,
+                        kafka_ts,
+                    )
+                )
             if batch and (len(batch) >= BATCH_SIZE or time.monotonic() - last_flush >= FLUSH_SECONDS):
                 flush(batch)
                 batch.clear()

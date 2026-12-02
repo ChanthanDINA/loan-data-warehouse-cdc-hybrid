@@ -1,10 +1,10 @@
 # PostgreSQL Password Policy
 
-How `postgres-lab` enforces the Digital Loan Portal's password rules, how to operate it, and how to test it. Run every command in PowerShell from the project root.
+How `dlp-postgres-primary` enforces the Digital Loan Portal's password rules, how to operate it, and how to test it. Run every command in PowerShell from the project root.
 
 | | |
 |---|---|
-| Server | `postgres-lab`, PostgreSQL 17 |
+| Server | `dlp-postgres-primary`, PostgreSQL 17 |
 | Active since | 1 December 2026 |
 | Extensions | `credcheck` (rules), `pg_cron` (timed unlock) |
 | Files | `database/password_policy/` |
@@ -29,7 +29,7 @@ The rules apply when a password is set. Passwords that existed before the policy
 Open a session as administrator:
 
 ```powershell
-docker exec -it postgres-lab psql -U postgres -W
+docker exec -it dlp-postgres-primary psql -U postgres -W
 ```
 
 | Task | Command |
@@ -58,7 +58,7 @@ Airflow's `banking_batch_etl` signs in as `postgres` (`PG_USER` and `PG_PASSWORD
 
 1. Pause the DAG.
 2. `ALTER ROLE postgres PASSWORD '...' VALID UNTIL 'infinity';`
-3. Update `PG_PASSWORD` for Airflow and recreate its containers. Update `POSTGRES_PASSWORD` in `b. postgres-db\compose.yaml` and saved DBeaver connections.
+3. Update `PG_PASSWORD` for Airflow and recreate its containers. Update `POSTGRES_PASSWORD` in `postgres-cluster\compose.yaml` and saved DBeaver connections.
 4. Run the DAG once, then unpause it.
 
 A separate, limited account for that DAG would be safer than the superuser.
@@ -80,8 +80,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\database\password_policy\a
 
 ## 3. Notes
 
-- **There is one server and one data volume, `postgres-db_postgres_data`.** Never change `name: postgres-db_postgres_data` in `compose.yaml`: another name starts an empty server, and every application loses its database (this happened on 1 December).
-- **The rules live only in `compose.policy.yaml`.** `compose.yaml` in `b. postgres-db` defines the plain server, and the `.env` file beside it loads both, so `docker compose up -d` in that folder keeps the policy. Test changes on a separate server first.
+- **The data volume of the primary is named in `PRIMARY_VOLUME` in `postgres-cluster\.env`.** It changes after a failover; never edit it by hand. A wrong name is refused and never starts an empty server.
+- **The rules live only in `compose.policy.yaml`.** `compose.yaml` in `postgres-cluster` defines the plain server, and the `.env` file beside it loads both, so `docker compose up -d` in that folder keeps the policy. Test changes on a separate server first.
 - **`\password` in psql is refused.** It sends a pre-hashed password, which cannot be checked. Use `ALTER ROLE`. The server hides the password in its log, but psql may keep the command in its history, so do not run it on a shared computer.
 - **Reuse relies on the 450-day interval.** `credcheck` also records rejected passwords, so with the 5-entry count alone, five failed attempts would allow an old password again.
 - **Keep `credcheck.password_ignore_case` off.** When on, the upper and lower case rules stop working without warning.
@@ -120,7 +120,7 @@ Run it after applying the policy, after rotating a password, after a PostgreSQL 
 
 | Date | Server | Result |
 |---|---|---|
-| 1 Dec 2026 | `postgres-lab`, 90-day rule, before local passwords were required | 46 passed, 0 failed |
+| 1 Dec 2026 | `dlp-postgres-primary`, 90-day rule, before local passwords were required | 46 passed, 0 failed |
 | 1 Dec 2026 | Separate server with local passwords and the 60-day rule | 43 passed, 0 failed (services skipped) |
 | 1 Dec 2026 | Plain PostgreSQL 17 without the policy | 8 passed, 29 failed, as intended: the script detects a missing policy |
 
@@ -141,15 +141,15 @@ Not covered by the script:
 | Accounts stay locked after 60 minutes | Unlock job failed | `SELECT * FROM cron.job_run_details ORDER BY runid DESC LIMIT 5;` |
 | A service stopped after a password change | Secret not updated, or expiry not set to `infinity` | See "Rotate the project's service passwords" |
 | Airflow containers unhealthy after a restart | Their health check takes about 9 of 10 allowed seconds | Wait a few minutes; raise the limit to 30 seconds |
-| Server does not start after `apply.ps1` | See `docker logs postgres-lab` | `apply.ps1 -Remove` |
-| Portal shows Request failed (500) and the log says `password authentication failed for user "etl_user"` | Wrong data volume, or the password changed | `docker inspect postgres-lab` must show `postgres-db_postgres_data` |
+| Server does not start after `apply.ps1` | See `docker logs dlp-postgres-primary` | `apply.ps1 -Remove` |
+| Portal shows Request failed (500) and the log says `password authentication failed for user "etl_user"` | Wrong data volume, or the password changed | `docker inspect dlp-postgres-primary` must show the volume in `PRIMARY_VOLUME` |
 
 ## 6. Open items
 
 | Item | Needs |
 |---|---|
 | Run `rotate.ps1`: the three project passwords predate the policy and do not meet it | Administrator password |
-| Run `test.ps1` on `postgres-lab` with the 60-day rule | Administrator password |
+| Run `test.ps1` on `dlp-postgres-primary` with the 60-day rule | Administrator password |
 | Change the `postgres` password, which is plain text in `compose.yaml` | Server owner, together with Airflow |
 | Give `banking_batch_etl` its own limited account instead of `postgres` | Airflow owner |
 | Remove test accounts `credcheck_test` and `credcheck_lock_test` | Server owner |

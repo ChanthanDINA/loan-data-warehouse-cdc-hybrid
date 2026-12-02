@@ -52,7 +52,7 @@ INSERT INTO app_roles(role_code, role_name, description, is_system) VALUES
     ('ADMIN','Administrator','Platform administration',TRUE),
     ('LOAN_OFFICER','Loan Officer','Loan origination and servicing',TRUE),
     ('ANALYST','Analyst','Portfolio reporting and analysis',TRUE),
-    ('DEMO','Demo','Training and demonstration access',TRUE)
+    ('DEMO','Demo','Demonstration access',TRUE)
 ON CONFLICT (role_code) DO NOTHING;
 INSERT INTO app_roles(role_code, role_name, description, permissions, is_system) VALUES
     ('CREDIT_MANAGER','Credit Manager','Independent credit decision',

@@ -2,7 +2,7 @@
 set -euo pipefail
 BOOTSTRAP="${BOOTSTRAP_SERVERS:-kafka:9092}"
 # Kafka accepts TLS only; the client settings are mounted into the broker container.
-TLS=(--command-config /opt/loan-cdc-tls/client-ssl.properties)
+TLS=(--command-config /opt/dlp/kafka-tls/client-ssl.properties)
 for topic in \
   loan_oltp.public.customers \
   loan_oltp.public.loan_products \

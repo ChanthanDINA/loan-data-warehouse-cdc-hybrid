@@ -5,8 +5,8 @@
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File .\security\postgres.ps1
 param(
-    [string]$StackDir = 'C:\DataEngineering\b. postgres-db',
-    [string]$Container = 'postgres-lab',
+    [string]$StackDir = 'C:\DataEngineering\postgres-cluster',
+    [string]$Container = 'dlp-postgres-primary',
     [string]$Database = 'loan_oltp',
     [string]$ProjectDir = (Join-Path $PSScriptRoot '..'),
     [string]$ConnectUrl = 'http://localhost:8083',
@@ -71,7 +71,7 @@ function Test-Connector {
 # ---------- checks ----------
 foreach ($f in 'ca.crt', 'postgres.crt', 'postgres.key') { if (-not (Test-Path -LiteralPath (Join-Path $certs $f))) { Stop-WithError "security\certs\$f is missing. Run security\init.ps1 first." } }
 if (-not (Test-Path -LiteralPath $projectEnv)) { Stop-WithError ".env not found in $ProjectDir" }
-$nodes = @($Container) + @('STANDBY1', 'STANDBY2' | ForEach-Object { Get-StackSetting "${_}_NAME" ('postgres-' + $_.ToLower()) } | Where-Object { docker ps -q --filter "name=^$_`$" })
+$nodes = @($Container) + @('STANDBY1', 'STANDBY2' | ForEach-Object { Get-StackSetting "${_}_NAME" ('dlp-postgres-' + $_.ToLower()) } | Where-Object { docker ps -q --filter "name=^$_`$" })
 if ((Invoke-Sql 'SELECT 1;').Ok -eq $false) {
     $secure = Read-Host 'Password for the postgres administrator' -AsSecureString
     $p = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
@@ -134,6 +134,12 @@ ALTER TABLE public.customers ADD COLUMN IF NOT EXISTS phone_digest char(64);
 CREATE UNIQUE INDEX IF NOT EXISTS customers_phone_digest_key ON public.customers (phone_digest);
 -- The portal's account makes the encrypted backups (security/backup.ps1), so it must read every sequence.
 GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO etl_user;
+-- Product naming (1.0): the live demo table's name column.
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'cdc_demo_events' AND column_name = 'student_name') THEN
+    ALTER TABLE public.cdc_demo_events RENAME COLUMN student_name TO name;
+  END IF;
+END $$;
 '@
 $r = Invoke-Sql $schema $Container $Database
 if (-not $r.Ok) { Stop-WithError "The customers table could not be changed: $($r.Text). TLS is on; the portal still stores data as before." }
@@ -142,13 +148,13 @@ if (-not $r.Ok) { Stop-WithError "The customers table could not be changed: $($r
 Write-Step 'Restarting the portal with verified TLS'
 $before = [IO.File]::ReadAllBytes($projectEnv)
 Set-ProjectSetting 'PG_SSLMODE' 'verify-full'
-if (-not (Invoke-Project up -d --no-deps app) -or -not (Wait-Until { Test-Portal } 120)) {
+if (-not (Invoke-Project up -d --no-deps portal) -or -not (Wait-Until { Test-Portal } 120)) {
     [IO.File]::WriteAllBytes($projectEnv, $before)
-    Invoke-Project up -d --no-deps app | Out-Null
-    Stop-WithError 'The portal did not start with verified TLS. It was started as before. Check: docker compose logs app'
+    Invoke-Project up -d --no-deps portal | Out-Null
+    Stop-WithError 'The portal did not start with verified TLS. It was started as before. Check: docker compose logs portal'
 }
 $plain = Get-Value "SELECT count(*) FROM public.customers WHERE phone NOT LIKE 'enc:v1:%' OR customer_name NOT LIKE 'enc:v1:%' OR phone_digest IS NULL;" $Container $Database
-if ($plain -ne '0') { Stop-WithError "$plain customers are not encrypted yet. Check: docker compose logs app" }
+if ($plain -ne '0') { Stop-WithError "$plain customers are not encrypted yet. Check: docker compose logs portal" }
 # Phone numbers are now unique through their keyed hash.
 Get-Value 'ALTER TABLE public.customers DROP CONSTRAINT IF EXISTS customers_phone_key; ALTER TABLE public.customers ALTER COLUMN phone_digest SET NOT NULL;' $Container $Database | Out-Null
 # Old row versions still hold the plain values: rewrite both tables so only ciphertext

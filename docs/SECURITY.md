@@ -1,6 +1,6 @@
 # Security
 
-A hardened development and classroom baseline, not a certified production system.
+A hardened baseline for release 1.0. It has not been certified or independently penetration-tested; see "Known gaps" before a production rollout.
 
 ## Accounts and sessions
 
@@ -28,7 +28,7 @@ Every connection is encrypted with TLS, and customer names and phones, the wareh
 | Disburse | Not own approval | Not own approval | | | Not own approval | | |
 | Portfolio analytics | Yes | Yes | | Yes | | Yes | |
 | Update reporting data | Yes | Yes | | | | | |
-| CDC Control Room | Yes | Yes | | | | | Status and playground only |
+| CDC Control Room | Yes | Yes | | | | | Status and live demo only |
 | Restart failed CDC connector | Yes | | | | | | |
 | Users, change approvals, audit | Yes | Yes | | | | | |
 | Custom roles, unlock accounts | Yes | | | | | | |
@@ -63,7 +63,7 @@ Lending controls are in `app/loan_policy.py` and described in the [SOP](SOP-LOAN
 
 ## Network
 
-Kafka, Kafka Connect, Kafka UI and Mailpit have no sign-in, and Mailpit shows password reset links. Compose publishes them and ClickHouse on 127.0.0.1 only. Set `BIND_ADDRESS=0.0.0.0` only on a trusted classroom network.
+Kafka, Kafka Connect, Kafka UI and Mailpit have no sign-in, and Mailpit shows password reset links. Compose publishes them and ClickHouse on 127.0.0.1 only. Set `BIND_ADDRESS=0.0.0.0` only on a trusted private network.
 
 ## Before production
 
