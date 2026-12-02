@@ -524,4 +524,30 @@ body:not(.swal2-toast-shown) > div:where(.swal2-container).swal2-backdrop-show {
 .notification-swal-popup .swal2-actions { gap: 8px !important; }
 .notification-own { display: inline-block !important; margin-left: 4px !important; padding: 0 7px !important; border-radius: 99px !important; background: var(--p-flat-bg) !important; color: var(--p-flat) !important; font-size: 12px !important; font-weight: 600 !important; }
 .notification-item.is-unread { border-left: 3px solid var(--accent) !important; }
+
+/* ---------- form validation ---------- */
+.field-error { display: flex !important; align-items: center !important; gap: 6px !important; margin-top: 6px !important; color: var(--p-bad) !important; font-size: 13px !important; font-weight: 500 !important; animation: ui-field-error .18s ease-out; }
+.form-control.is-invalid, .form-select.is-invalid { border-color: var(--p-bad) !important; background-image: none !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-bad) 15%, transparent) !important; }
+.input-group:has(.is-invalid) .input-group-text { border-color: var(--p-bad) !important; }
+.auth-input-wrap:has(.is-invalid) { border-color: var(--p-bad) !important; }
+.auth-input-wrap + .field-error { margin-bottom: 4px !important; }
+@keyframes ui-field-error { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+
+/* ---------- phone menu backdrop ---------- */
+.sidebar-backdrop { position: fixed !important; inset: 0 !important; z-index: 105 !important; background: rgba(10, 20, 40, .45) !important; animation: ui-fade-in .2s ease-out; }
+@media (min-width: 992px) { .sidebar-backdrop { display: none !important; } }
+@keyframes ui-fade-in { from { opacity: 0; } to { opacity: 1; } }
+
+/* ---------- small polish ---------- */
+.status-badge { white-space: nowrap !important; }
+#apply_loan_amount::-webkit-outer-spin-button, #apply_loan_amount::-webkit-inner-spin-button { -webkit-appearance: none !important; margin: 0 !important; }
+#apply_loan_amount { -moz-appearance: textfield !important; appearance: textfield !important; }
+@media (prefers-reduced-motion: reduce) { .field-error, .sidebar-backdrop { animation: none !important; } }
+
+/* ---------- sign-in fields: one focus ring, on the rounded field ---------- */
+.auth-input-wrap input:focus, .auth-input-wrap input:focus-visible { outline: none !important; box-shadow: none !important; }
+.auth-input-wrap:focus-within { border-color: var(--accent) !important; box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .18) !important; }
+.auth-input-wrap:has(.is-invalid):focus-within { border-color: var(--p-bad) !important; box-shadow: 0 0 0 3px color-mix(in srgb, var(--p-bad) 15%, transparent) !important; }
+/* The status badge would squeeze the form title on small phones. */
+@media (max-width: 575.98px) { #apply .status-badge { display: none !important; } }
 }

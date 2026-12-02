@@ -9,10 +9,10 @@
     <meta name="description" content="Digital Loan Portal — lending operations and portfolio intelligence.">
     <title>Digital Loan Portal | Lending Operations</title>
 
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
-    <link href="https://cdn.jsdelivr.net/npm/sweetalert2@11.26.26/dist/sweetalert2.min.css" rel="stylesheet">
-    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700;800&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
+    <link href="/static/vendor/bootstrap/bootstrap.min.css" rel="stylesheet">
+    <link href="/static/vendor/bootstrap-icons/bootstrap-icons.min.css" rel="stylesheet">
+    <link href="/static/vendor/sweetalert2/sweetalert2.min.css" rel="stylesheet">
+    <link href="/static/vendor/fonts/fonts.css" rel="stylesheet">
 
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%233156d4'/%3E%3Cpath d='M8 3 3 6v1h10V6zM4 8h1.5v3H4zm3.25 0h1.5v3h-1.5zM10.5 8H12v3h-1.5zM3 12h10v1H3z' fill='%23fff'/%3E%3C/svg%3E">
     <link href="/static/css/base.css" rel="stylesheet">
@@ -26,6 +26,7 @@
         <div class="app-loading-subtitle">Restoring your session...</div>
     </div>
     <div class="app-shell">
+        <div class="sidebar-backdrop" id="sidebarBackdrop" hidden></div>
         <aside class="sidebar" id="sidebar">
             <div class="brand">
                 <div class="brand-mark"><i class="bi bi-bank2"></i></div>
@@ -75,7 +76,7 @@
                         aria-label="Collapse sidebar" title="Collapse sidebar">
                         <i class="bi bi-layout-sidebar-inset"></i>
                     </button>
-                    <button class="mobile-toggle" id="mobileToggle" aria-label="Open navigation">
+                    <button class="mobile-toggle" id="mobileToggle" aria-label="Open navigation" aria-controls="sidebar" aria-expanded="false">
                         <i class="bi bi-list"></i>
                     </button>
                     <div>
@@ -119,7 +120,7 @@
                             </div>
                             <div class="profile-card-row">
                                 <span>Session</span>
-                                <strong class="profile-session-status">Authenticated</strong>
+                                <strong class="profile-session-status">Active</strong>
                             </div>
                             <button class="profile-signout" type="button" onclick="signOut()">
                                 <i class="bi bi-box-arrow-right"></i>
@@ -156,21 +157,21 @@
                                         <span class="status-badge status-pending">NEW · PENDING</span>
                                     </div>
 
-                                    <form id="loanForm">
+                                    <form id="loanForm" novalidate>
                                         <div class="row g-3">
                                             <div class="col-md-6">
                                                 <label class="form-label" for="apply_customer_name">Customer name <span class="text-danger">*</span></label>
-                                                <input class="form-control" id="apply_customer_name" name="customer_name" placeholder="e.g. Sokha Chan" required minlength="2" maxlength="150">
+                                                <input class="form-control" id="apply_customer_name" data-label="the customer's name" name="customer_name" placeholder="e.g. Sokha Chan" required minlength="2" maxlength="150">
                                             </div>
 
                                             <div class="col-md-6">
                                                 <label class="form-label" for="apply_phone">Phone number <span class="text-danger">*</span></label>
-                                                <input class="form-control" id="apply_phone" name="phone" placeholder="Enter phone number" required minlength="6" maxlength="30">
+                                                <input class="form-control" id="apply_phone" data-label="a phone number" name="phone" placeholder="Enter phone number" required minlength="6" maxlength="30">
                                             </div>
 
                                             <div class="col-md-6">
                                                 <label class="form-label" for="apply_city">City <span class="text-danger">*</span></label>
-                                                <select class="form-select" id="apply_city" name="city" required>
+                                                <select class="form-select" id="apply_city" data-label="a city" name="city" required>
                                                     <option>Phnom Penh</option>
                                                     <option>Siem Reap</option>
                                                     <option>Battambang</option>
@@ -181,7 +182,7 @@
 
                                             <div class="col-md-6">
                                                 <label class="form-label" for="product">Loan product <span class="text-danger">*</span></label>
-                                                <select class="form-select" name="product_code" id="product" required>
+                                                <select class="form-select" name="product_code" id="product" data-label="a loan product" required>
                                                     <option value="">Loading products...</option>
                                                 </select>
                                             </div>
@@ -190,14 +191,14 @@
                                                 <label class="form-label" for="apply_loan_amount">Loan amount (USD) <span class="text-danger">*</span></label>
                                                 <div class="input-group">
                                                     <span class="input-group-text">$</span>
-                                                    <input class="form-control" id="apply_loan_amount" name="loan_amount" type="number" min="1" max="10000000" step=".01" placeholder="0.00" required>
+                                                    <input class="form-control" id="apply_loan_amount" data-label="the loan amount" name="loan_amount" type="number" min="1" max="10000000" step=".01" placeholder="0.00" required>
                                                 </div>
                                                 <div class="form-note">Enter the requested principal amount.</div>
                                             </div>
 
                                             <div class="col-md-6">
                                                 <label class="form-label" for="apply_tenor_months">Tenor (months) <span class="text-danger">*</span></label>
-                                                <select class="form-select" id="apply_tenor_months" name="tenor_months" required>
+                                                <select class="form-select" id="apply_tenor_months" data-label="the tenor" name="tenor_months" required>
                                                     <option>6</option>
                                                     <option selected>12</option>
                                                     <option>18</option>
@@ -210,7 +211,7 @@
 
                                             <div class="col-12">
                                                 <label class="form-label" for="apply_loan_purpose">Loan purpose <span class="text-danger">*</span></label>
-                                                <textarea class="form-control" id="apply_loan_purpose" name="loan_purpose" rows="3" minlength="3" maxlength="1000" placeholder="Briefly describe the purpose of this loan..." required></textarea>
+                                                <textarea class="form-control" id="apply_loan_purpose" data-label="the purpose of the loan" name="loan_purpose" rows="3" minlength="3" maxlength="1000" placeholder="Briefly describe the purpose of this loan..." required></textarea>
                                             </div>
 
                                             <div class="col-12 d-flex align-items-center flex-wrap gap-3 pt-2">
@@ -239,7 +240,7 @@
                                 </div>
 
                                 <div class="ui-toolbar">
-                                    <input class="form-control" type="search" id="loanSearch" placeholder="Search customer or application no." aria-label="Search loan applications">
+                                    <input class="form-control" type="search" id="loanSearch" placeholder="Search customer or application" aria-label="Search loan applications">
                                     <select class="form-select" id="statusFilter" onchange="loadLoans()" aria-label="Filter by status">
                                         <option value="">All statuses</option>
                                         <option value="PENDING">Pending</option>
@@ -498,21 +499,21 @@
                         <span class="auth-brand-icon"><i class="bi bi-bank2"></i></span>
                         <strong>Digital Loan Portal</strong>
                     </div>
-                    <div class="auth-welcome">WELCOME BACK</div>
+                    <div class="auth-welcome">STAFF SIGN-IN</div>
                     <h2>Welcome to<br>Digital Loan Portal</h2>
                     <p class="auth-intro">Sign in with your authorized account to continue to lending operations.</p>
 
-                    <form id="authForm" class="auth-form">
+                    <form id="authForm" class="auth-form" novalidate>
                         <label for="authUsername">Username</label>
                         <div class="auth-input-wrap">
                             <i class="bi bi-person"></i>
-                            <input id="authUsername" autocomplete="username" required placeholder="Enter your username">
+                            <input id="authUsername" autocomplete="username" required placeholder="Enter your username" data-label="your username">
                         </div>
 
                         <label for="authPassword">Password</label>
                         <div class="auth-input-wrap">
                             <i class="bi bi-lock"></i>
-                            <input id="authPassword" type="password" autocomplete="current-password" required placeholder="Enter your password">
+                            <input id="authPassword" type="password" autocomplete="current-password" required placeholder="Enter your password" data-label="your password">
                         </div>
 
                         <div class="auth-forgot-row"><a href="#" id="forgotPasswordLink">Forgot password?</a></div>
@@ -534,9 +535,9 @@
         </div>
     </div>
 
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11.26.26/dist/sweetalert2.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+    <script src="/static/vendor/bootstrap/bootstrap.bundle.min.js"></script>
+    <script src="/static/vendor/sweetalert2/sweetalert2.min.js"></script>
+    <script src="/static/vendor/chartjs/chart.umd.min.js"></script>
     <script src="/static/js/dialog.js"></script>
     <script src="/static/js/app.js"></script>
     <script src="/static/js/admin.js"></script>

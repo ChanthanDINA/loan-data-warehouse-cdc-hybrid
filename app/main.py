@@ -241,18 +241,25 @@ def record_user_activity(token, method, path, status_code, ip_address, user_agen
         logger.exception("Unable to record API activity audit event")
 
 
+DOCS_CSP = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
+    "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: https://fastapi.tiangolo.com; "
+    "object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
+)
+
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
     "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    # Every portal file is served locally (app/static/vendor), so nothing else is allowed.
     "Content-Security-Policy": (
         "default-src 'self'; "
-        "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; "
-        "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://fonts.googleapis.com; "
-        "font-src 'self' data: https://cdn.jsdelivr.net https://fonts.gstatic.com; "
-        "img-src 'self' data: https://fastapi.tiangolo.com; "
-        "connect-src 'self' https://cdn.jsdelivr.net; "
+        "script-src 'self' 'unsafe-inline'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self' data:; "
+        "img-src 'self' data:; "
+        "connect-src 'self'; "
         "object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     ),
 }
@@ -265,6 +272,9 @@ async def capture_user_activity(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path
     response.headers.update(SECURITY_HEADERS)
+    if path in ("/docs", "/redoc", "/docs/oauth2-redirect"):
+        # FastAPI's API reference pages load their viewer from a CDN.
+        response.headers["Content-Security-Policy"] = DOCS_CSP
     if request.url.scheme == "https":
         response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if path.startswith("/api/"):

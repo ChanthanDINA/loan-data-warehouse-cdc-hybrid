@@ -196,7 +196,7 @@ def pipeline_status(dsn, client_factory):
                 "kafka",
                 "Kafka",
                 "ok",
-                f"Broker available; {missing} table(s) have no events yet"
+                f"Broker available; {missing} {'table has' if missing == 1 else 'tables have'} no events yet"
                 if missing
                 else "Broker and topics available",
             )

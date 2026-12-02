@@ -35,8 +35,6 @@ services:
       - ./security/certs/clickhouse.crt:/etc/clickhouse-server/tls/clickhouse.crt:ro
       - ./security/certs/clickhouse.key:/etc/clickhouse-server/tls/clickhouse.key:ro
       - ./security/certs/ca.crt:/etc/clickhouse-server/tls/ca.crt:ro
-      - ./warehouse/dw_schema.sql:/docker-entrypoint-initdb.d/01_dw_schema.sql:ro
-      - ./warehouse/cdc/cdc_raw_schema.sql:/docker-entrypoint-initdb.d/02_cdc_raw_schema.sql:ro
     healthcheck:
       test:
         - CMD
@@ -51,6 +49,34 @@ services:
       timeout: 5s
       retries: 30
       start_period: 10s
+    networks:
+      - app
+
+  # Creates the warehouse database and tables once ClickHouse is healthy. The
+  # schema files are idempotent, so this runs on every start and then exits.
+  # (The image's own first-start setup cannot be used: it is skipped with the
+  # encrypted disk and cannot reach the TLS-only ports.)
+  clickhouse-init:
+    image: clickhouse/clickhouse-server:26.11.2.4
+    container_name: dlp-clickhouse-init
+    restart: "no"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-loan_user}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        for f in /schema/*.sql; do
+        clickhouse-client --host clickhouse --user "$$CLICKHOUSE_USER" --password "$$CLICKHOUSE_PASSWORD" --multiquery < "$$f" || exit 1;
+        done; echo "Warehouse schema ready"
+    volumes:
+      - ./warehouse/dw_schema.sql:/schema/01_dw_schema.sql:ro
+      - ./warehouse/cdc/cdc_raw_schema.sql:/schema/02_cdc_raw_schema.sql:ro
+      - ./security/clickhouse/client.xml:/etc/clickhouse-client/config.xml:ro
+      - ./security/certs/ca.crt:/etc/clickhouse-server/tls/ca.crt:ro
     networks:
       - app
 
@@ -238,8 +264,8 @@ services:
     depends_on:
       kafka:
         condition: service_healthy
-      clickhouse:
-        condition: service_healthy
+      clickhouse-init:
+        condition: service_completed_successfully
     volumes:
       - ./security/certs/ca.crt:/tls/ca.crt:ro
     networks:
@@ -318,8 +344,8 @@ services:
       - ./security/certs/portal.crt:/tls/portal.crt:ro
       - ./security/certs/portal.key:/tls/portal.key:ro
     depends_on:
-      clickhouse:
-        condition: service_healthy
+      clickhouse-init:
+        condition: service_completed_successfully
       mailpit:
         condition: service_started
     healthcheck:

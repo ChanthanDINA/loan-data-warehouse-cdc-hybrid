@@ -14,6 +14,52 @@
                 maximumFractionDigits: 2
             });
 
+        /**
+         * Checks a form marked novalidate and shows messages under each field, in the
+         * portal's style. Returns true when every field is valid.
+         */
+        function validateForm(form) {
+            let first = null;
+            form.querySelectorAll('input, select, textarea').forEach(field => {
+                const host = field.closest('.input-group, .auth-input-wrap') || field;
+                if (host.nextElementSibling?.classList.contains('field-error')) host.nextElementSibling.remove();
+                field.classList.remove('is-invalid');
+                field.removeAttribute('aria-invalid');
+                if (field.disabled || field.checkValidity()) return;
+                const label = field.dataset.label
+                    || (form.querySelector(`label[for="${field.id}"]`)?.textContent || 'this field').replace('*', '').trim().toLowerCase();
+                const v = field.validity;
+                const message = v.valueMissing ? `Enter ${label}.`
+                    : v.tooShort ? `Use at least ${field.minLength} characters.`
+                    : v.rangeUnderflow ? `Enter at least ${field.min}.`
+                    : v.rangeOverflow ? `Enter at most ${Number(field.max).toLocaleString()}.`
+                    : v.stepMismatch ? 'Use at most two decimal places.'
+                    : v.badInput ? 'Enter a number.'
+                    : field.validationMessage;
+                const note = document.createElement('div');
+                note.className = 'field-error';
+                note.id = `${field.id || field.name}-error`;
+                note.innerHTML = `<i class="bi bi-exclamation-circle" aria-hidden="true"></i> ${escapeHTML(message)}`;
+                host.insertAdjacentElement('afterend', note);
+                field.classList.add('is-invalid');
+                field.setAttribute('aria-invalid', 'true');
+                field.setAttribute('aria-describedby', note.id);
+                first = first || field;
+            });
+            if (first) first.focus();
+            return !first;
+        }
+
+        // Messages disappear as soon as the field is corrected.
+        document.addEventListener('input', event => {
+            const field = event.target;
+            if (!field.classList?.contains('is-invalid') || !field.checkValidity()) return;
+            field.classList.remove('is-invalid');
+            field.removeAttribute('aria-invalid');
+            const host = field.closest('.input-group, .auth-input-wrap') || field;
+            if (host.nextElementSibling?.classList.contains('field-error')) host.nextElementSibling.remove();
+        });
+
         function escapeHTML(value) {
             return String(value ?? '').replace(/[&<>"']/g, char => ({
                 '&': '&amp;',
@@ -221,6 +267,7 @@
 
         $('loanForm').addEventListener('submit', async event => {
             event.preventDefault();
+            if (!validateForm(event.target)) return;
 
             const button = $('submitBtn');
             if (button.disabled) return;
@@ -662,6 +709,8 @@
         // =========================================================
 
         let currentUser = null;
+        const ROLE_LABELS = { SUPERADMIN: 'Superadmin', ADMIN: 'Administrator', LOAN_OFFICER: 'Loan Officer', CREDIT_MANAGER: 'Credit Manager',
+            LOAN_OPERATIONS: 'Loan Operations', ANALYST: 'Analyst', DEMO: 'Demo User' };
 
         function applyIdentity(user) {
             currentUser = user;
@@ -673,7 +722,7 @@
                 .slice(0, 2)
                 .map(part => part.charAt(0).toUpperCase())
                 .join('') || 'U';
-            const role = String(user.role || 'USER').replaceAll('_', ' ');
+            const role = ROLE_LABELS[user.role] || String(user.role || 'User').replaceAll('_', ' ').toLowerCase().replace(/^./, c => c.toUpperCase());
 
             $('profileInitials').textContent = initials;
             $('profileCardInitials').textContent = initials;
@@ -1101,6 +1150,7 @@
             form.addEventListener('submit', async event => {
                 event.preventDefault();
                 errorBox.textContent = '';
+                if (!validateForm(form)) return;
                 const button = form.querySelector('button[type="submit"]');
                 button.disabled = true;
 
@@ -1129,8 +1179,15 @@
         // MOBILE NAVIGATION
         // =========================================================
 
-        $('mobileToggle')?.addEventListener('click', () => {
-            $('sidebar').classList.toggle('open');
+        function setMobileMenu(open) {
+            $('sidebar').classList.toggle('open', open);
+            $('sidebarBackdrop').hidden = !open;
+            $('mobileToggle')?.setAttribute('aria-expanded', String(open));
+        }
+        $('mobileToggle')?.addEventListener('click', () => setMobileMenu(!$('sidebar').classList.contains('open')));
+        $('sidebarBackdrop').addEventListener('click', () => setMobileMenu(false));
+        document.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && $('sidebar').classList.contains('open')) setMobileMenu(false);
         });
 
         document.querySelectorAll('.side-nav .nav-link').forEach(link => {
@@ -1140,7 +1197,7 @@
                 });
 
                 link.classList.add('active');
-                $('sidebar').classList.remove('open');
+                setMobileMenu(false);
             });
         });
 
