@@ -12,7 +12,7 @@ docker exec -it postgres-lab psql -U postgres -d postgres
 
 ```sql
 CREATE USER etl_user WITH LOGIN;
-\password etl_user
+ALTER ROLE etl_user PASSWORD 'choose-a-strong-password' VALID UNTIL 'infinity';
 CREATE DATABASE loan_oltp OWNER etl_user;
 \q
 ```
@@ -40,10 +40,10 @@ Create the replication role and publication, then set the role's password:
 
 ```powershell
 Get-Content .\database\cdc_replication_setup.sql -Raw | docker exec -i postgres-lab psql -U postgres -d loan_oltp
-docker exec -it postgres-lab psql -U postgres -d loan_oltp -c "\password debezium_user"
+docker exec -it postgres-lab psql -U postgres -d loan_oltp -c "ALTER ROLE debezium_user PASSWORD 'choose-a-strong-password' VALID UNTIL 'infinity'"
 ```
 
-If the password policy (section 8) is active, `\password` is refused because it sends a pre-hashed password that cannot be checked. Use `ALTER ROLE ... PASSWORD '...'` instead; the server masks it in its log.
+Do not use `\password`: the password policy refuses it, because it sends a pre-hashed password that cannot be checked. `VALID UNTIL 'infinity'` keeps a service password from expiring after 60 days.
 
 ## 3. CDC playground table
 
