@@ -40,6 +40,7 @@ A training platform for digital lending: a web portal where bank staff process l
 - Real-time CDC into ClickHouse, monitored in the portal's CDC Control Room
 - PostgreSQL with one primary and two standbys; optional automatic failover
 - The same password policy for portal accounts and PostgreSQL accounts
+- Encryption in transit (TLS everywhere) and at rest (customer fields, warehouse disk, backups)
 
 ## Architecture
 
@@ -76,15 +77,15 @@ A training platform for digital lending: a web portal where bank staff process l
 
 | Service | Address | Purpose |
 |---|---|---|
-| Loan portal | http://localhost:8000 | Portal and API; API reference at `/docs` |
-| PostgreSQL primary | `localhost:5432` | Reads and writes |
-| PostgreSQL standbys | `localhost:5433`, `localhost:5434` | Read only, same accounts |
-| ClickHouse | http://localhost:8123 | Warehouse |
+| Loan portal | https://localhost:8443 | Portal and API; API reference at `/docs`. http://localhost:8000 redirects |
+| PostgreSQL primary | `localhost:5432` | Reads and writes; TLS required |
+| PostgreSQL standbys | `localhost:5433`, `localhost:5434` | Read only, same accounts; TLS required |
+| ClickHouse | https://localhost:8123 | Warehouse; HTTPS only |
 | Kafka Connect | http://localhost:8083 | Debezium connector API |
 | Kafka UI | http://localhost:8088 | Topics and messages |
-| Mailpit | http://localhost:8025 | Inbox for password reset emails |
+| Mailpit | https://localhost:8025 | Inbox for password reset emails |
 
-Everything except the portal listens on this computer only. PostgreSQL is managed separately, in `C:\DataEngineering\b. postgres-db`, because Airflow and other projects share it.
+Everything except the portal listens on this computer only. Certificates come from a local CA; trust it once as described in [docs/ENCRYPTION.md](docs/ENCRYPTION.md). PostgreSQL is managed separately, in `C:\DataEngineering\b. postgres-db`, because Airflow and other projects share it.
 
 ## Getting started
 
@@ -100,8 +101,9 @@ Follow [docs/SETUP.md](docs/SETUP.md). In short:
 
 1. Create the `loan_oltp` database and the `etl_user` account in PostgreSQL.
 2. Copy `.env.example` to `.env` and fill in every value. Never commit `.env`.
-3. Enable logical replication and register the Debezium connector.
-4. Start the stack and run the first ETL load.
+3. Create the keys and certificates: `security\init.ps1` ([docs/ENCRYPTION.md](docs/ENCRYPTION.md)).
+4. Enable logical replication and register the Debezium connector.
+5. Start the stack, run `security\postgres.ps1`, and run the first ETL load.
 
 ### Start and stop
 
@@ -118,7 +120,7 @@ docker compose up -d --build --no-deps app
 docker compose up -d --build --no-deps cdc-consumer
 ```
 
-Then sign in at http://localhost:8000 with the account set in `APP_BOOTSTRAP_USERNAME`. Every new account must change its password at first sign-in.
+Then sign in at https://localhost:8443 with the account set in `APP_BOOTSTRAP_USERNAME`. Every new account must change its password at first sign-in.
 
 ## Configuration
 
@@ -135,6 +137,8 @@ All settings are in `.env`; `.env.example` lists them.
 | `DUAL_APPROVAL_THRESHOLD` | Amount needing a second approval | 50000 |
 | `ETL_OVERLAP_SECONDS` | Re-read window for late commits | 120 |
 | `BIND_ADDRESS` | Address of infrastructure ports | 127.0.0.1 |
+| `PII_ENCRYPTION_KEY`, `PII_HMAC_KEY`, `CLICKHOUSE_DISK_KEY`, `KAFKA_SSL_PASSWORD` | Encryption keys, created by `security\init.ps1`. Keep a copy offline | required |
+| `PG_SSLMODE` | Set to `verify-full` by `security\postgres.ps1` | prefer |
 
 Fixed rules: passwords of 14 or more characters with upper and lower case, a number and a symbol; expiry after 60 days; no reuse of the last 5; lock for 60 minutes after 3 failed sign-ins; sign-out after 15 minutes without activity.
 
@@ -182,17 +186,14 @@ Every action asks for the `postgres` administrator password and does not store i
 
 ### Backups
 
-The cluster protects against a failed node, not against deleted data or a lost computer. Back up regularly and keep copies on another device.
+The cluster protects against a failed node, not against deleted data or a lost computer. Back up regularly and keep copies on another device. Backups are encrypted as they are written; only the holder of `backup.key` can read them.
 
 ```powershell
-$env:PGPASSWORD = Read-Host 'postgres password'
-docker exec -e PGPASSWORD postgres-lab pg_dump -U postgres -Fc -f /tmp/loan_oltp.dump loan_oltp
-docker cp postgres-lab:/tmp/loan_oltp.dump ".\backups\loan_oltp_$(Get-Date -Format yyyyMMdd_HHmm).dump"
-docker exec postgres-lab rm /tmp/loan_oltp.dump
-Remove-Item Env:PGPASSWORD
+powershell -NoProfile -ExecutionPolicy Bypass -File .\security\backup.ps1                       # loan_oltp
+powershell -NoProfile -ExecutionPolicy Bypass -File .\security\restore.ps1 -File <backup> -Check  # verify
 ```
 
-`backups/` is ignored by Git. Backups contain customer data and password hashes: store them safely.
+Restoring, full backups and older plain backups are covered in [docs/ENCRYPTION.md](docs/ENCRYPTION.md).
 
 ## Health check
 
@@ -201,10 +202,11 @@ Run these after a restart or a change. Each line should match the expected resul
 | Check | Command | Expected |
 |---|---|---|
 | Containers | `docker compose ps` and `docker ps --filter name=postgres` | All `Up`, health `healthy` where shown |
-| Portal | `Invoke-RestMethod http://localhost:8000/health` | `status: ok` |
+| Portal | `Invoke-RestMethod https://localhost:8443/health` | `status: ok` |
 | PostgreSQL cluster | `cluster.ps1 -Action status` | `No problems.` |
 | CDC connector | Status command above | `RUNNING`, `RUNNING` |
-| ClickHouse | `Invoke-RestMethod http://localhost:8123/ping` | `Ok.` |
+| ClickHouse | `Invoke-RestMethod https://localhost:8123/ping` | `Ok.` |
+| Encryption | `security\clickhouse.ps1`, then `security\backup.ps1` and `restore.ps1 -Check` | All data on the encrypted disk; backup readable |
 | Pipeline | Portal, CDC Control Room | All checks green, consumer lag 0 |
 | Warehouse | Portal, Portfolio Analytics | Same application count as Manage Loans |
 
@@ -212,7 +214,8 @@ ClickHouse may show more rows than PostgreSQL in its raw tables until it merges 
 
 ## Security
 
-- Secrets live in `.env` and `cdc/connect/connector-secrets.properties`, both ignored by Git.
+- Secrets live in `.env`, `security/certs/` and `cdc/connect/connector-secrets.properties`, all ignored by Git.
+- Every connection is encrypted with TLS; customer names and phones, the warehouse and backups are encrypted at rest ([docs/ENCRYPTION.md](docs/ENCRYPTION.md)).
 - Portal passwords and PostgreSQL passwords follow the same rules ([docs/PASSWORD-POLICY.md](docs/PASSWORD-POLICY.md)).
 - Activity, sign-in and loan history records are append-only for the application.
 - Infrastructure ports have no authentication and are bound to this computer only.
@@ -227,12 +230,15 @@ app/                       Loan portal (FastAPI)
   portfolio_analytics.py   Warehouse queries for analytics
   cdc_monitor.py           CDC Control Room checks and events
   activity_alerts.py       Alerts to administrators
+  pii.py                   Encryption of customer fields
+  serve.py                 HTTPS server and redirect
   static/                  index.html, css/, js/
 cdc/                       Debezium connector, Kafka topic script, CDC consumer
 database/
   *.sql                    PostgreSQL schema, replication and roles
   password_policy/         PostgreSQL password rules, apply, test and rotate scripts
   cluster/                 Primary and two standbys: compose file and cluster.ps1
+security/                  Keys, certificates, TLS and encryption scripts, encrypted backups
 etl/                       PostgreSQL to ClickHouse ETL
 warehouse/                 ClickHouse schemas and analytical queries
 docs/                      Documentation
@@ -245,6 +251,7 @@ docker-compose.yml         Portal, Kafka, Connect, ClickHouse, consumer, tools
 |---|---|
 | [Setup](docs/SETUP.md) | PostgreSQL, CDC and first start |
 | [PostgreSQL cluster](docs/POSTGRES-CLUSTER.md) | Primary and standbys, failover, automatic mode, tests |
+| [Encryption](docs/ENCRYPTION.md) | TLS, field and disk encryption, keys, encrypted backups |
 | [Password policy](docs/PASSWORD-POLICY.md) | Rules, operations, test and rotation scripts |
 | [Security](docs/SECURITY.md) | Accounts, roles, controls and known gaps |
 | [Loan processing SOP](docs/SOP-LOAN-PROCESSING.md) | Procedure for bank staff |
@@ -259,5 +266,6 @@ docker-compose.yml         Portal, Kafka, Connect, ClickHouse, consumer, tools
 | Analytics out of date | ETL not run | Run the ETL, or "Update reporting data" in the portal |
 | CDC Control Room shows the connector failed | It lost PostgreSQL during a restart | Restart it in the Control Room, or `cluster.ps1 -Action slots` |
 | Account locked | 3 failed sign-ins | Wait 60 minutes, or a Superadmin unlocks it |
-| Password reset email missing | Local email only | Open Mailpit at http://localhost:8025 |
+| Password reset email missing | Local email only | Open Mailpit at https://localhost:8025 |
+| Browser warns about the certificate | Local CA not trusted | See [docs/ENCRYPTION.md](docs/ENCRYPTION.md), setup step 5 |
 | `No such image: postgres-lab-policy:17` | Docker images were cleaned up | `docker build -t postgres-lab-policy:17 database\password_policy` |

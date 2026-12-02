@@ -151,11 +151,19 @@ function Copy-Node([string]$Name, [string]$Volume) {
     docker rm -f $nodeName 2>&1 | Out-Null
     if ((Get-Value "SELECT count(*) FROM pg_replication_slots WHERE slot_name = '$Name' AND NOT active;") -eq '1') { Get-Value "SELECT pg_drop_replication_slot('$Name');" | Out-Null }
     Set-Slot $Name
+    # With TLS on (security/postgres.ps1) only encrypted connections are accepted.
+    $tls = if ((Get-Value 'SHOW ssl;') -eq 'on') { ' sslmode=require' } else { '' }
     $saved = $env:PGPASSWORD
     try {
         $env:PGPASSWORD = Get-Setting 'REPLICATION_PASSWORD'
-        docker run --rm --network (Get-Network) -e PGPASSWORD -v "${Volume}:/var/lib/postgresql/data" --user postgres --entrypoint pg_basebackup $Image -d "host=$Container user=replicator dbname=postgres application_name=$Name" -w -D /var/lib/postgresql/data -R -X stream -S $Name -c fast 2>&1 | ForEach-Object { "$_" } | Out-Host
+        docker run --rm --network (Get-Network) -e PGPASSWORD -v "${Volume}:/var/lib/postgresql/data" --user postgres --entrypoint pg_basebackup $Image -d "host=$Container user=replicator dbname=postgres application_name=$Name$tls" -w -D /var/lib/postgresql/data -R -X stream -S $Name -c fast 2>&1 | ForEach-Object { "$_" } | Out-Host
         $copied = $LASTEXITCODE -eq 0
+        # The copy itself is encrypted; afterwards the standby also checks the primary's
+        # certificate against the CA file that came with the copy.
+        if ($copied -and $tls) {
+            docker run --rm -v "${Volume}:/var/lib/postgresql/data" --user postgres --entrypoint sed $Image -i 's#sslmode=require#sslmode=verify-full sslrootcert=/var/lib/postgresql/data/root.crt#' /var/lib/postgresql/data/postgresql.auto.conf | Out-Null
+            $copied = $LASTEXITCODE -eq 0
+        }
     }
     finally { $env:PGPASSWORD = $saved }
     if (-not $copied) { throw "The copy to $Name failed." }
@@ -515,6 +523,9 @@ function Enable-Cluster {
     docker exec $Container rm -f /tmp/cluster_backup.sql
     if (-not $copied) { Stop-WithError 'Backup is incomplete. Nothing changed.' }
     Write-Host "Backup: $dump"
+    # Encrypted with security/backup.ps1 once its certificate exists.
+    $protect = Join-Path $PSScriptRoot '..\..\security\backup.ps1'
+    if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\security\certs\backup.crt')) { & powershell -NoProfile -ExecutionPolicy Bypass -File $protect -Protect $dump | Out-Host }
 
     Write-Step 'Building the server image'
     docker build -q -t $Image $policyDir | Out-Null

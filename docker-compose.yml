@@ -3,6 +3,9 @@
 #
 # PostgreSQL is an existing shared container (postgres-lab).
 # This Compose project intentionally does NOT create another PostgreSQL service.
+#
+# Every connection is encrypted with certificates from security/init.ps1
+# (docs/ENCRYPTION.md). Run it once before the first start.
 
 services:
   # ---------------------------------------------------------------------------
@@ -17,10 +20,19 @@ services:
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-loan_user}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+      # Key of the encrypted disk. Without it the warehouse cannot be read.
+      CLICKHOUSE_DISK_KEY: ${CLICKHOUSE_DISK_KEY:?Run security/init.ps1}
     ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:8123:8123"
+      # HTTPS only. Host port 8123 is kept for existing tools: enable SSL in them.
+      - "${BIND_ADDRESS:-127.0.0.1}:8123:8443"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
+      - ./security/clickhouse/encrypted-disk.xml:/etc/clickhouse-server/config.d/encrypted-disk.xml:ro
+      - ./security/clickhouse/tls.xml:/etc/clickhouse-server/config.d/tls.xml:ro
+      - ./security/clickhouse/client.xml:/etc/clickhouse-client/config.xml:ro
+      - ./security/certs/clickhouse.crt:/etc/clickhouse-server/tls/clickhouse.crt:ro
+      - ./security/certs/clickhouse.key:/etc/clickhouse-server/tls/clickhouse.key:ro
+      - ./security/certs/ca.crt:/etc/clickhouse-server/tls/ca.crt:ro
       - ./warehouse/dw_schema.sql:/docker-entrypoint-initdb.d/01_dw_schema.sql:ro
       - ./warehouse/cdc/cdc_raw_schema.sql:/docker-entrypoint-initdb.d/02_cdc_raw_schema.sql:ro
     healthcheck:
@@ -51,12 +63,21 @@ services:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093,PLAINTEXT_HOST://:29092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:29092
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      # Clients connect over TLS only. The controller listener carries no data and
+      # is not published.
+      KAFKA_LISTENERS: SSL://:9092,CONTROLLER://:9093,SSL_HOST://:29092
+      KAFKA_ADVERTISED_LISTENERS: SSL://kafka:9092,SSL_HOST://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,SSL:SSL,SSL_HOST:SSL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
-      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: SSL
+      KAFKA_SSL_KEYSTORE_FILENAME: kafka.p12
+      KAFKA_SSL_KEYSTORE_TYPE: PKCS12
+      KAFKA_SSL_KEYSTORE_CREDENTIALS: kafka.pass
+      KAFKA_SSL_KEY_CREDENTIALS: kafka.pass
+      KAFKA_SSL_TRUSTSTORE_TYPE: PEM
+      KAFKA_SSL_TRUSTSTORE_LOCATION: /etc/kafka/secrets/ca.crt
+      KAFKA_SSL_ENABLED_PROTOCOLS: TLSv1.3,TLSv1.2
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
@@ -68,8 +89,12 @@ services:
     volumes:
       - kafka_data:/var/lib/kafka/data
       - ./cdc/kafka:/opt/loan-cdc-scripts:ro
+      - ./security/kafka:/opt/loan-cdc-tls:ro
+      - ./security/certs/kafka.p12:/etc/kafka/secrets/kafka.p12:ro
+      - ./security/certs/kafka.pass:/etc/kafka/secrets/kafka.pass:ro
+      - ./security/certs/ca.crt:/etc/kafka/secrets/ca.crt:ro
     healthcheck:
-      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 --command-config /opt/loan-cdc-tls/client-ssl.properties >/dev/null 2>&1"]
       interval: 10s
       timeout: 10s
       retries: 20
@@ -102,10 +127,22 @@ services:
       CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
       CONNECT_CONFIG_PROVIDERS: file
       CONNECT_CONFIG_PROVIDERS_FILE_CLASS: org.apache.kafka.common.config.provider.FileConfigProvider
+      # TLS to Kafka for the worker, its producers and its consumers.
+      CONNECT_SECURITY_PROTOCOL: SSL
+      CONNECT_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_SSL_TRUSTSTORE_LOCATION: /kafka/tls/ca.crt
+      CONNECT_PRODUCER_SECURITY_PROTOCOL: SSL
+      CONNECT_PRODUCER_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_PRODUCER_SSL_TRUSTSTORE_LOCATION: /kafka/tls/ca.crt
+      CONNECT_CONSUMER_SECURITY_PROTOCOL: SSL
+      CONNECT_CONSUMER_SSL_TRUSTSTORE_TYPE: PEM
+      CONNECT_CONSUMER_SSL_TRUSTSTORE_LOCATION: /kafka/tls/ca.crt
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:8083:8083"
     volumes:
       - ./cdc/connect/connector-secrets.properties:/opt/kafka/external-config/connector-secrets.properties:ro
+      # Also used by the connector to check the PostgreSQL certificate.
+      - ./security/certs/ca.crt:/kafka/tls/ca.crt:ro
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://localhost:8083/connectors >/dev/null"]
       interval: 10s
@@ -131,10 +168,15 @@ services:
     environment:
       KAFKA_CLUSTERS_0_NAME: loan-cdc
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      KAFKA_CLUSTERS_0_PROPERTIES_SECURITY_PROTOCOL: SSL
+      KAFKA_CLUSTERS_0_PROPERTIES_SSL_TRUSTSTORE_TYPE: PEM
+      KAFKA_CLUSTERS_0_PROPERTIES_SSL_TRUSTSTORE_LOCATION: /tls/ca.crt
       KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: loan-connect
       KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://connect:8083
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:8088:8080"
+    volumes:
+      - ./security/certs/ca.crt:/tls/ca.crt:ro
     networks:
       - app_network
 
@@ -146,9 +188,19 @@ services:
     image: axllent/mailpit:latest
     container_name: week7-mailpit
     restart: unless-stopped
+    environment:
+      # Email is accepted only after STARTTLS; the inbox is served over HTTPS.
+      MP_SMTP_TLS_CERT: /tls/mailpit.crt
+      MP_SMTP_TLS_KEY: /tls/mailpit.key
+      MP_SMTP_REQUIRE_STARTTLS: "true"
+      MP_UI_TLS_CERT: /tls/mailpit.crt
+      MP_UI_TLS_KEY: /tls/mailpit.key
     ports:
-      - "${BIND_ADDRESS:-127.0.0.1}:8025:8025"   # Web inbox
-      - "${BIND_ADDRESS:-127.0.0.1}:1025:1025"   # SMTP
+      - "${BIND_ADDRESS:-127.0.0.1}:8025:8025"   # Web inbox (HTTPS)
+      - "${BIND_ADDRESS:-127.0.0.1}:1025:1025"   # SMTP with STARTTLS
+    volumes:
+      - ./security/certs/mailpit.crt:/tls/mailpit.crt:ro
+      - ./security/certs/mailpit.key:/tls/mailpit.key:ro
     networks:
       - app_network
 
@@ -167,8 +219,12 @@ services:
     environment:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_GROUP_ID: loan-dw-clickhouse-raw-v1
+      KAFKA_SECURITY_PROTOCOL: SSL
+      KAFKA_SSL_CA_FILE: /tls/ca.crt
       CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_PORT: "8443"
+      CLICKHOUSE_SECURE: "true"
+      CLICKHOUSE_CA_FILE: /tls/ca.crt
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-loan_user}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
       CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-loan_dw}
@@ -179,6 +235,8 @@ services:
         condition: service_healthy
       clickhouse:
         condition: service_healthy
+    volumes:
+      - ./security/certs/ca.crt:/tls/ca.crt:ro
     networks:
       - app_network
 
@@ -203,8 +261,23 @@ services:
       APP_BOOTSTRAP_PASSWORD: ${APP_BOOTSTRAP_PASSWORD:?Set APP_BOOTSTRAP_PASSWORD in .env}
       APP_BOOTSTRAP_ROLE: ${APP_BOOTSTRAP_ROLE:-ADMIN}
 
+      # PostgreSQL TLS. security/postgres.ps1 sets PG_SSLMODE=verify-full once the
+      # server has its certificate.
+      PGSSLMODE: ${PG_SSLMODE:-prefer}
+      PGSSLROOTCERT: /tls/ca.crt
+
+      # Customer name and phone are encrypted with these keys (app/pii.py).
+      PII_ENCRYPTION_KEY: ${PII_ENCRYPTION_KEY:?Run security/init.ps1}
+      PII_HMAC_KEY: ${PII_HMAC_KEY:?Run security/init.ps1}
+
+      # Portal over HTTPS on 8443; port 8000 redirects to it.
+      PORTAL_TLS_CERT: /tls/portal.crt
+      PORTAL_TLS_KEY: /tls/portal.key
+
       CLICKHOUSE_HOST: clickhouse
-      CLICKHOUSE_PORT: "8123"
+      CLICKHOUSE_PORT: "8443"
+      CLICKHOUSE_SECURE: "true"
+      CLICKHOUSE_CA_FILE: /tls/ca.crt
       CLICKHOUSE_USER: ${CLICKHOUSE_USER:-loan_user}
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
       CLICKHOUSE_DATABASE: ${CLICKHOUSE_DATABASE:-loan_dw}
@@ -213,6 +286,8 @@ services:
       # CDC Control Room
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_GROUP_ID: loan-dw-clickhouse-raw-v1
+      KAFKA_SECURITY_PROTOCOL: SSL
+      KAFKA_SSL_CA_FILE: /tls/ca.crt
       DEBEZIUM_CONNECT_URL: http://connect:8083
       DEMO_PG_HOST: postgres-lab
       DEMO_PG_DATABASE: loan_oltp
@@ -225,10 +300,16 @@ services:
       SMTP_USERNAME: ""
       SMTP_PASSWORD: ""
       SMTP_FROM: dlp-local@localhost
-      SMTP_USE_TLS: "false"
-      PORTAL_BASE_URL: http://localhost:8000
+      SMTP_USE_TLS: "true"
+      SMTP_CA_FILE: /tls/ca.crt
+      PORTAL_BASE_URL: https://localhost:8443
     ports:
-      - "8000:8000"
+      - "8000:8000"   # Redirects to HTTPS
+      - "8443:8443"
+    volumes:
+      - ./security/certs/ca.crt:/tls/ca.crt:ro
+      - ./security/certs/portal.crt:/tls/portal.crt:ro
+      - ./security/certs/portal.key:/tls/portal.key:ro
     depends_on:
       clickhouse:
         condition: service_healthy

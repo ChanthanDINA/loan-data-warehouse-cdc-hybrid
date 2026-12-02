@@ -27,6 +27,12 @@ from decimal import Decimal
 import psycopg
 import clickhouse_connect
 
+# pii, loan_policy and cdc_monitor live in the portal folder (/app in the container).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import pii  # noqa: E402
+from cdc_monitor import clickhouse_tls  # noqa: E402
+from loan_policy import mask_phone  # noqa: E402
+
 
 # ============================================================
 # CONFIGURATION
@@ -310,10 +316,20 @@ def main():
             port=CH_PORT,
             username=CH_USER,
             password=CH_PASSWORD,
-            database=CH_DATABASE
+            database=CH_DATABASE,
+            **clickhouse_tls()
         )
 
         print("ClickHouse connected.")
+
+        # Phone numbers loaded before they were masked are masked in place, the
+        # same way as mask_phone(), so they compare equal on the next run.
+        if ch.query("SELECT count() FROM dim_customer WHERE NOT startsWith(phone, '•')").result_rows[0][0]:
+            ch.command(
+                "ALTER TABLE dim_customer UPDATE phone = concat(repeat('•', toUInt64(greatest(lengthUTF8(phone) - 3, 3))), "
+                "substringUTF8(phone, toInt64(greatest(lengthUTF8(phone) - 2, 1)))) "
+                "WHERE NOT startsWith(phone, '•') SETTINGS mutations_sync = 2"
+            )
 
         # Upgrade warehouses created before soft deletes were supported.
         ch.command(
@@ -382,6 +398,10 @@ def main():
 
             old = known_dims.get(customer_id)
 
+            # Names are decrypted for reporting. Phone numbers are not needed
+            # there and are kept masked.
+            customer_name = pii.decrypt(customer_name, "customer_name")
+            phone = mask_phone(pii.decrypt(phone, "phone"))
             attributes = (
                 customer_name,
                 phone,

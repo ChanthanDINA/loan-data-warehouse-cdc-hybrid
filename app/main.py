@@ -8,6 +8,7 @@ import hmac
 import secrets
 import re
 import smtplib
+import ssl
 from email.message import EmailMessage
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import IntegrityError
 
 import activity_alerts
+import pii
 import cdc_monitor
 import loan_policy
 import portfolio_analytics
@@ -263,6 +265,8 @@ async def capture_user_activity(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path
     response.headers.update(SECURITY_HEADERS)
+    if request.url.scheme == "https":
+        response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
     elif path == "/" or path.startswith("/static/"):
@@ -457,7 +461,8 @@ def send_password_reset_email(email: str, username: str, raw_token: str):
     )
     with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
         if SMTP_USE_TLS:
-            server.starttls()
+            # The certificate is checked against the local CA when one is given.
+            server.starttls(context=ssl.create_default_context(cafile=os.getenv("SMTP_CA_FILE") or None))
         if SMTP_USERNAME:
             server.login(SMTP_USERNAME, SMTP_PASSWORD)
         server.send_message(message)
@@ -717,9 +722,51 @@ def ensure_identity_store():
             """), {"username": BOOTSTRAP_USERNAME})
 
 
+# True once customers.phone_digest exists (added by security/postgres.ps1). Until
+# then customer fields are stored as before, so the portal works in both states.
+customer_encryption = False
+
+
+def prepare_customer_encryption():
+    """Encrypt customer rows and stored change requests that are still plain text."""
+    global customer_encryption
+    with engine.begin() as connection:
+        if not connection.execute(text("""
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'customers' AND column_name = 'phone_digest'
+        """)).first():
+            logger.warning("Customer data is stored unencrypted: run security/postgres.ps1")
+            return
+        rows = connection.execute(text("""
+            SELECT customer_id, customer_name, phone FROM customers
+            WHERE phone NOT LIKE 'enc:v1:%' OR customer_name NOT LIKE 'enc:v1:%' OR phone_digest IS NULL
+            FOR UPDATE
+        """)).mappings().all()
+        for row in rows:
+            phone = pii.decrypt(row["phone"], "phone")
+            connection.execute(text("""
+                UPDATE customers SET customer_name = :name, phone = :phone, phone_digest = :digest
+                WHERE customer_id = :id
+            """), {"id": row["customer_id"], "name": pii.encrypt(pii.decrypt(row["customer_name"], "customer_name"), "customer_name"),
+                  "phone": pii.encrypt(phone, "phone"), "digest": pii.phone_digest(phone)})
+        requests = connection.execute(text("""
+            SELECT approval_id, proposed_change FROM app_privileged_approvals
+            WHERE action_type = 'LOAN_EDIT'
+              AND (proposed_change->>'phone' NOT LIKE 'enc:v1:%' OR proposed_change->>'customer_name' NOT LIKE 'enc:v1:%')
+        """)).mappings().all()
+        for item in requests:
+            change = item["proposed_change"] if isinstance(item["proposed_change"], dict) else json.loads(item["proposed_change"])
+            connection.execute(text("UPDATE app_privileged_approvals SET proposed_change = CAST(:c AS jsonb) WHERE approval_id = :id"),
+                               {"id": item["approval_id"], "c": json.dumps(pii.seal(change), default=str)})
+        if rows or requests:
+            logger.info("Encrypted %s customers and %s change requests", len(rows), len(requests))
+    customer_encryption = True
+
+
 @app.on_event("startup")
 def initialize_identity_store():
     ensure_identity_store()
+    prepare_customer_encryption()
 
 
 def current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme)):
@@ -1366,7 +1413,8 @@ def ch_client():
         port=int(os.getenv("CLICKHOUSE_PORT", "8123")),
         username=os.getenv("CLICKHOUSE_USER", "loan_user"),
         password=os.environ["CLICKHOUSE_PASSWORD"],
-        database=os.getenv("CLICKHOUSE_DATABASE", "loan_dw")
+        database=os.getenv("CLICKHOUSE_DATABASE", "loan_dw"),
+        **cdc_monitor.clickhouse_tls()
     )
 
 
@@ -1487,6 +1535,8 @@ def list_privileged_approvals(status: str = "PENDING", limit: int = 200,
         # Credential hashes never leave the server.
         if "password_hash" in (item["proposed_change"] or {}):
             item["proposed_change"] = {"password": "[hidden]"}
+        elif isinstance(item["proposed_change"], dict):
+            item["proposed_change"] = pii.reveal(dict(item["proposed_change"]))
         items.append(item)
     add_current_values(items)
     return items
@@ -1507,7 +1557,7 @@ def add_current_values(items):
             if not pending:
                 continue
             rows = connection.execute(text(query), {"ids": [int(i["target_id"]) for i in pending]}).mappings()
-            current = {row["id"]: dict(row) for row in rows}
+            current = {row["id"]: pii.reveal(dict(row)) for row in rows}
             for item in pending:
                 item["current_values"] = current.get(int(item["target_id"]))
 
@@ -1547,6 +1597,7 @@ def review_privileged_approval(approval_id: int, payload: ApprovalReview,
 
     proposed = request_row["proposed_change"]
     if isinstance(proposed, str): proposed = json.loads(proposed)
+    proposed = pii.reveal(dict(proposed))
     target_id = int(request_row["target_id"])
     try:
         action = request_row["action_type"]
@@ -1686,6 +1737,8 @@ def edit_loan(loan_id: int, payload: LoanEdit,
     reject_if(loan_policy.edit_blocked_reason(target))
     proposed = payload.model_dump(exclude={"reason"})
     proposed["loan_amount"] = str(payload.loan_amount)
+    if customer_encryption:
+        proposed = pii.seal(proposed)
     return _queue_privileged_action("LOAN_EDIT","Loan application",loan_id,
                                     target["application_number"],proposed,payload.reason,user)
 
@@ -1723,7 +1776,7 @@ def get_loan(connection, loan_id: int, lock: bool = False):
     """ + (" FOR UPDATE OF l" if lock else "")), {"id": loan_id}).mappings().first()
     if not row:
         raise HTTPException(status_code=404, detail="Loan application not found")
-    return dict(row)
+    return pii.reveal(dict(row))
 
 
 def loan_events(connection, loan):
@@ -1833,25 +1886,28 @@ def create_loan(payload: LoanCreate,
             # 2. Find or register the customer. An application never changes an
             # existing customer record; that requires an approved amendment.
             name, phone, city = payload.customer_name, payload.phone, payload.city
-            customer = connection.execute(
-                text("""
+            if customer_encryption:
+                insert = """
+                    INSERT INTO customers (customer_name, phone, city, phone_digest)
+                    VALUES (:name, :phone, :city, :digest)
+                    ON CONFLICT (phone_digest) DO NOTHING
+                    RETURNING customer_id"""
+                lookup = "SELECT customer_id, customer_name, city FROM customers WHERE phone_digest = :digest FOR UPDATE"
+                values = {"name": pii.encrypt(name, "customer_name"), "phone": pii.encrypt(phone, "phone"),
+                          "city": city, "digest": pii.phone_digest(phone)}
+            else:
+                insert = """
                     INSERT INTO customers (customer_name, phone, city)
                     VALUES (:name, :phone, :city)
                     ON CONFLICT (phone) DO NOTHING
-                    RETURNING customer_id
-                """),
-                {"name": name, "phone": phone, "city": city}
-            ).fetchone()
+                    RETURNING customer_id"""
+                lookup = "SELECT customer_id, customer_name, city FROM customers WHERE phone = :phone FOR UPDATE"
+                values = {"name": name, "phone": phone, "city": city}
+            customer = connection.execute(text(insert), values).fetchone()
 
             if not customer:
-                customer = connection.execute(
-                    text("""
-                        SELECT customer_id, customer_name, city
-                        FROM customers WHERE phone = :phone FOR UPDATE
-                    """),
-                    {"phone": phone}
-                ).fetchone()
-                if (customer.customer_name.strip().lower() != name.lower()
+                customer = connection.execute(text(lookup), values).fetchone()
+                if (pii.decrypt(customer.customer_name, "customer_name").strip().lower() != name.lower()
                         or customer.city.strip().lower() != city.lower()):
                     raise HTTPException(
                         status_code=409,
@@ -2008,17 +2064,9 @@ def list_loans(
             OR l.loan_status = CAST(:status AS TEXT)
         )
 
-        AND (
-            CAST(:search AS TEXT) IS NULL
-            OR c.customer_name ILIKE
-                '%' || CAST(:search AS TEXT) || '%'
-            OR l.application_number ILIKE
-                '%' || CAST(:search AS TEXT) || '%'
-        )
-
         ORDER BY l.created_at DESC
 
-        LIMIT 250
+        LIMIT :limit
     """)
 
     try:
@@ -2027,13 +2075,20 @@ def list_loans(
                 query,
                 {
                     "status": status,
-                    "search": search
+                    # Names are encrypted, so a search reads more rows and filters here.
+                    "limit": 5000 if search else 250
                 }
             ).fetchall()
 
         loans = []
+        needle = search.lower() if search else None
         for row in rows:
-            loan = rowdict(row)
+            loan = pii.reveal(rowdict(row))
+            if needle and needle not in (loan["customer_name"] or "").lower() \
+                    and needle not in loan["application_number"].lower() and search != loan["phone"]:
+                continue
+            if len(loans) >= 250:
+                break
             loan["phone"] = visible_phone(user, loan["phone"])
             loan["can_edit"] = loan_policy.edit_blocked_reason(loan) is None and not loan["change_pending"]
             loan["can_delete"] = (loan["loan_status"] in ("PENDING", "CANCELLED")
@@ -2119,21 +2174,24 @@ def _apply_edit_loan(
                 raise HTTPException(status_code=400, detail="Selected loan product does not exist")
 
             # Customer details are shared across applications for this customer.
+            name, phone = payload.customer_name.strip(), payload.phone.strip()
+            values = {"customer_name": name, "phone": phone, "city": payload.city.strip(),
+                      "customer_id": loan["customer_id"]}
+            digest = ""
+            if customer_encryption:
+                values.update(customer_name=pii.encrypt(name, "customer_name"), phone=pii.encrypt(phone, "phone"),
+                              digest=pii.phone_digest(phone))
+                digest = ", phone_digest = :digest"
             connection.execute(
-                text("""
+                text(f"""
                     UPDATE customers
                     SET customer_name = :customer_name,
                         phone = :phone,
-                        city = :city,
+                        city = :city{digest},
                         updated_at = NOW()
                     WHERE customer_id = :customer_id
                 """),
-                {
-                    "customer_name": payload.customer_name.strip(),
-                    "phone": payload.phone.strip(),
-                    "city": payload.city.strip(),
-                    "customer_id": loan["customer_id"]
-                }
+                values
             )
 
             # Product and amount belong only to the selected loan application.

@@ -23,6 +23,23 @@ logging.basicConfig(
 log = logging.getLogger("loan-cdc-consumer")
 
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+
+
+def kafka_tls():
+    """Settings for Kafka over TLS (KAFKA_SECURITY_PROTOCOL=SSL)."""
+    if os.getenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT").upper() != "SSL":
+        return {}
+    return {"security.protocol": "SSL", "ssl.ca.location": os.environ["KAFKA_SSL_CA_FILE"],
+            "ssl.endpoint.identification.algorithm": "https"}
+
+
+def clickhouse_tls():
+    """Settings for ClickHouse over HTTPS (CLICKHOUSE_SECURE=true)."""
+    if os.getenv("CLICKHOUSE_SECURE", "false").lower() != "true":
+        return {}
+    return {"secure": True, "verify": True, "ca_cert": os.environ["CLICKHOUSE_CA_FILE"]}
+
+
 GROUP_ID = os.getenv("KAFKA_GROUP_ID", "loan-dw-clickhouse-raw-v1")
 TOPICS = [
     "loan_oltp.public.customers",
@@ -45,6 +62,7 @@ ch = clickhouse_connect.get_client(
     database=os.getenv("CLICKHOUSE_DATABASE", "loan_dw"),
     connect_timeout=10,
     send_receive_timeout=30,
+    **clickhouse_tls(),
 )
 
 consumer = Consumer({
@@ -56,6 +74,7 @@ consumer = Consumer({
     "allow.auto.create.topics": False,
     # Debezium creates a topic with its first event; notice it quickly.
     "topic.metadata.refresh.interval.ms": 10000,
+    **kafka_tls(),
 })
 
 running = True

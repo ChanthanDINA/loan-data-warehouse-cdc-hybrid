@@ -18,6 +18,21 @@ from psycopg.rows import dict_row
 logger = logging.getLogger("digital-lending-api")
 
 KAFKA_BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
+
+
+def kafka_tls():
+    """Client settings for Kafka over TLS (KAFKA_SECURITY_PROTOCOL=SSL)."""
+    if os.getenv("KAFKA_SECURITY_PROTOCOL", "PLAINTEXT").upper() != "SSL":
+        return {}
+    return {"security.protocol": "SSL", "ssl.ca.location": os.environ["KAFKA_SSL_CA_FILE"],
+            "ssl.endpoint.identification.algorithm": "https"}
+
+
+def clickhouse_tls():
+    """Client settings for ClickHouse over HTTPS (CLICKHOUSE_SECURE=true)."""
+    if os.getenv("CLICKHOUSE_SECURE", "false").lower() != "true":
+        return {}
+    return {"secure": True, "verify": True, "ca_cert": os.environ["CLICKHOUSE_CA_FILE"]}
 CONSUMER_GROUP = os.getenv("KAFKA_GROUP_ID", "loan-dw-clickhouse-raw-v1")
 CONNECT_URL = os.getenv("DEBEZIUM_CONNECT_URL", "http://connect:8083").rstrip("/")
 CONNECTOR = os.getenv("DEBEZIUM_CONNECTOR", "loan-oltp-postgres-source")
@@ -95,7 +110,7 @@ def check_debezium():
 def check_kafka():
     """Broker, topics and consumer lag. Reading committed offsets does not join the group."""
     consumer = Consumer({"bootstrap.servers": KAFKA_BOOTSTRAP, "group.id": CONSUMER_GROUP,
-                         "enable.auto.commit": False, "socket.timeout.ms": 3000, "log_level": 0})
+                         "enable.auto.commit": False, "socket.timeout.ms": 3000, "log_level": 0, **kafka_tls()})
     try:
         metadata = consumer.list_topics(timeout=3)
         present = [t for t in TOPICS if t in metadata.topics and metadata.topics[t].error is None]

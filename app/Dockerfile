@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 COPY app/ ./
 COPY etl/ ./etl/
 
-EXPOSE 8000
+EXPOSE 8000 8443
 
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+# HTTPS on 8443 when PORTAL_TLS_CERT and PORTAL_TLS_KEY are set; see serve.py.
+CMD ["python", "serve.py"]

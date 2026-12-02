@@ -14,6 +14,8 @@ A hardened development and classroom baseline, not a certified production system
 
 `database/password_policy` applies the same password rules to PostgreSQL accounts. See [PASSWORD-POLICY.md](PASSWORD-POLICY.md).
 
+Every connection is encrypted with TLS, and customer names and phones, the warehouse and backups are encrypted at rest. See [ENCRYPTION.md](ENCRYPTION.md).
+
 ## Roles
 
 | Capability | Superadmin | Admin | Loan Officer | Credit Manager | Loan Operations | Analyst | Demo |

@@ -92,7 +92,7 @@ Invoke-RestMethod http://localhost:8083/connectors/loan-oltp-postgres-source/sta
 
 ## 7. Verify
 
-1. Sign in at http://localhost:8000 and submit a loan.
+1. Sign in at https://localhost:8443 and submit a loan.
 2. Select **Update reporting data** in Portfolio Analytics.
 3. In the portal, open **CDC Control Room** as an Administrator or Training User. All five stages should say Working. In **Playground**, insert, update and delete a record and watch it reach the warehouse. `r` is a snapshot read, `c` insert, `u` update, `d` delete; a delete is followed by a tombstone.
 

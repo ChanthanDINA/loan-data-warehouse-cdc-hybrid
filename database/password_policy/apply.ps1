@@ -88,6 +88,9 @@ $copied = $LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dump) -and (Select-S
 docker exec $Container rm -f /tmp/policy_backup.sql
 if (-not $copied) { Stop-WithError 'Backup is incomplete. Nothing changed.' }
 Write-Host "Backup: $dump"
+# Encrypted with security/backup.ps1 once its certificate exists.
+$protect = Join-Path $PSScriptRoot '..\..\security\backup.ps1'
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\security\certs\backup.crt')) { & powershell -NoProfile -ExecutionPolicy Bypass -File $protect -Protect $dump | Out-Host }
 
 docker build -q -t $Image $here
 if ($LASTEXITCODE -ne 0) { Stop-WithError 'Image build failed. Nothing changed.' }
